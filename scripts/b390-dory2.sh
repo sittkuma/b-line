@@ -5,8 +5,9 @@
 #   scripts/b390-dory2.sh check                 the host side: the render node and the xe driver
 #   scripts/b390-dory2.sh build                 build the image, kernels compiled for ptl-h
 #   scripts/b390-dory2.sh fetch                 download the model pack
-#   scripts/b390-dory2.sh serve [server args]   serve on 127.0.0.1; extra arguments go last, so they win
-#   scripts/b390-dory2.sh ui                    open the chat page (scripts/ui/dory.html) in the browser
+#   scripts/b390-dory2.sh serve [--ui] [server args]
+#                                               serve on 127.0.0.1; --ui opens the chat page (scripts/ui/dory.html) once
+#                                               it is ready; the other arguments go last, so they win
 #
 # Settings (environment): PACK=Q8_0|W4_G32-Q8 [Q8_0], MODELS=DIR [~/models/dory2-4b], PORT [8000], JOBS [4],
 # IMAGE [localhost/bline-b390]. XEN_* variables that are set are passed to the server.
@@ -36,9 +37,20 @@ check() {
   ((found)) || die "no usable Intel GPU render node"
 }
 
+# Opens the chat page once the server answers; gives up when the server's process ($$: serve ends in an exec) is gone.
+open_ui() {
+  local page="file://$PWD/scripts/ui/dory.html"
+  [[ $PORT == 8000 ]] || page+="?server=http://127.0.0.1:$PORT"
+  until curl -sf -o /dev/null -m 2 "http://127.0.0.1:$PORT/health"; do
+    kill -0 $$ 2>/dev/null || return 0
+    sleep 1
+  done
+  xdg-open "$page" >/dev/null 2>&1 || echo "b390-dory2: no browser opened; the chat page is $page" >&2
+}
+
 cmd=${1:-}
 [[ $# -eq 0 ]] || shift
-[[ $cmd == check || $cmd == ui ]] || command -v podman >/dev/null || die "podman not found (run this on the host, not in a toolbox)"
+[[ $cmd == check ]] || command -v podman >/dev/null || die "podman not found (run this on the host, not in a toolbox)"
 case $cmd in
   check) check ;;
   build)
@@ -60,21 +72,18 @@ case $cmd in
     echo "b390-dory2: $MODELS/$PACK is ready"
     ;;
   serve)
+    ui=0 args=()
+    for a in "$@"; do if [[ $a == --ui ]]; then ui=1; else args+=("$a"); fi; done
     check
     [[ -f $MODELS/$PACK/config.json ]] || die "no model in $MODELS/$PACK (run: PACK=$PACK $0 fetch)"
     export XEN_QUEUE_PRIORITY=${XEN_QUEUE_PRIORITY:-low}  # the B390 also draws the desktop
     envs=()
     while IFS= read -r v; do envs+=(-e "$v"); done < <(compgen -e | grep '^XEN_' || true)
+    if ((ui)); then open_ui & fi
     exec podman run --rm --init --name bline-dory2 --network host --security-opt label=disable \
       --device /dev/dri --group-add keep-groups -v "$MODELS:/models:ro" ${envs[@]+"${envs[@]}"} "$IMAGE" \
       build/xenithium-server --model "/models/$PACK" --tp 1 --card 0 --slots 1 --context 262144 --kv int8 \
-      --dory-loop-draft 1 --thinking-budget 32768 --host 127.0.0.1 --port "$PORT" "$@"
+      --dory-loop-draft 1 --thinking-budget 32768 --host 127.0.0.1 --port "$PORT" ${args[@]+"${args[@]}"}
     ;;
-  ui)
-    page="file://$PWD/scripts/ui/dory.html"
-    [[ $PORT == 8000 ]] || page+="?server=http://127.0.0.1:$PORT"
-    echo "b390-dory2: $page"
-    xdg-open "$page" || die "no browser opened: open that address yourself"
-    ;;
-  *) sed -n '2,12p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,13p' "$0" >&2; exit 2 ;;
 esac
