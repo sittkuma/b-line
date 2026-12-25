@@ -105,10 +105,11 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
 
 - `PACK=W4_G32-Q8` before `fetch` and `serve` picks the 2.69 GiB pack: less memory read per token, so faster, and less
   exact (KL 0.04371 against 0.00078).
-- `serve` runs one slot, the full 262,144-token context, int8 KV and `--dory-loop-draft 1` (lossless self-drafting):
-  about 11 GiB by calculation (Q8_0 weights 4.1, KV 6.1 of which half is the draft pass's own cache, states and scratch
-  0.6). `serve --kv int4` takes 2.3 GiB off, `serve --context 65536` 4.6 GiB. Arguments
-  after `serve` go to the server and win, e.g. `serve --context 131072` or `serve --dory-loops 1 --dory-loop-draft 0`
+- `serve` runs one slot, the full 262,144-token context and int8 KV, without self-drafting: about 8 GiB by calculation
+  (Q8_0 weights 4.1, KV 3.05, states and scratch 0.5). `serve --kv int4` takes 1.2 GiB off, `serve --context 65536` 2.3 GiB.
+  `serve --dory-loop-draft 1` turns self-drafting on: 3 GiB more for its own KV cache, a slower read of every prompt, and
+  faster writing with four loops only (table below). Arguments
+  after `serve` go to the server and win, e.g. `serve --context 131072` or `serve --dory-loops 1`
   (one loop instead of four: about twice the speed on B70, a weaker model). KV memory is slots x context.
 - `serve --ui` also opens `scripts/ui/dory.html` once the server is ready, a small chat page: loops 1-4 and thinking
   (off, efficient, full, with an optional limit) per message, instructions, images when the server runs with vision, and
@@ -138,6 +139,18 @@ found in every run). "Split" = the split decode attention for Dory's three Q-hea
 **Benchmark:** `scripts/bench-dory.py --both-drafts` measures this machine: speed and long texts (16K, 32K, 65K tokens) for 1, 2
 and 4 loops with and without drafting, and 48 questions that the script checks itself. It starts and stops the server; stop
 yours first. An interrupted run carries on with `--out DIR`; `--quick` is a short version for a running server.
+
+**Loops and drafting** (`bench-dory.py`, Q8_0, int8 KV, low priority; 48 questions, asked with drafting on; one run):
+
+| loops | questions right | fact pairs, 16K / 32K | drafts | writing, short / 16K / 32K tok/s | reading, 16K / 32K tok/s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 37 | 0/3, 0/3 | not used | 19.1 / 18.4 / 17.7 | 532 / 398 |
+| 2 | 43 | 2/3, 3/3 | off | 13.7 / 13.1 / 12.3 | 362 / 269 |
+| 2 | | 2/3, 3/3 | on | 13.7 / 11.9 / 10.8 | 217 / 160 |
+| 4 | 45 | 2/3, 3/3 | off | 8.7 / 8.3 / 7.9 | 220 / 163 |
+| 4 | | 2/3, 3/3 | on | 10.7 / 8.8 / 8.5 | 153 / 116 |
+
+None of six texts was the same letter for letter with and without drafting: the two ways round differently.
 
 ### From the GNOME top bar
 

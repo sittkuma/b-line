@@ -97,7 +97,7 @@ export default class DoryPreferences extends ExtensionPreferences {
             title: 'Server',
             description: 'The model and more server options are in ~/.config/bline-dory2.env',
         });
-        const login = new Adw.SwitchRow({title: 'Start at login', subtitle: 'The server holds about 11 GB of memory while it runs'});
+        const login = new Adw.SwitchRow({title: 'Start at login', subtitle: 'The server holds about 8 GB of memory while it runs'});
         settings.bind('start-at-login', login, 'active', Gio.SettingsBindFlags.DEFAULT);
         server.add(login);
         server.add(textRow(settings, 'server-url', 'Address'));
