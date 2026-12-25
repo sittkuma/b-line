@@ -1,0 +1,7 @@
+.dory-busy { color: #5fc4bb; }
+.dory-dialog { width: 640px; spacing: 12px; }
+.dory-head { font-weight: bold; }
+.dory-status { font-size: 0.9em; opacity: 0.75; }
+.dory-scroll { max-height: 420px; }
+.dory-answer { padding: 4px 12px 4px 0; line-height: 1.4; }
+.dory-entry { padding: 9px 12px; }

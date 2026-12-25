@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.dory" path="/org/gnome/shell/extensions/dory/">
+    <key name="ask" type="as">
+      <default><![CDATA[['<Super>j']]]></default>
+      <summary>Open the question window</summary>
+    </key>
+    <key name="loops" type="i">
+      <range min="1" max="4"/>
+      <default>2</default>
+      <summary>Loops for each answer: more are better, fewer are faster</summary>
+    </key>
+    <key name="thinking" type="s">
+      <choices>
+        <choice value="off"/>
+        <choice value="medium"/>
+        <choice value="full"/>
+      </choices>
+      <default>'off'</default>
+      <summary>Whether the model thinks before it answers</summary>
+    </key>
+    <key name="max-tokens" type="i">
+      <range min="64" max="32768"/>
+      <default>2048</default>
+      <summary>The longest answer in tokens, thinking included</summary>
+    </key>
+    <key name="instructions" type="s">
+      <default>'Answer briefly and in the language of the question.'</default>
+      <summary>Instructions sent with every conversation</summary>
+    </key>
+    <key name="server-url" type="s">
+      <default>'http://127.0.0.1:8000'</default>
+      <summary>The server's address</summary>
+    </key>
+    <key name="start-at-login" type="b">
+      <default>false</default>
+      <summary>Start the server at login (it holds about 11 GB of memory while it runs)</summary>
+    </key>
+  </schema>
+</schemalist>

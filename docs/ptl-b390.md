@@ -126,6 +126,23 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
   `XEN_QUEUE_PRIORITY=low` (`XEN_QUEUE_PRIORITY=normal` before `serve` turns that off). On the laptop below the
   desktop stayed responsive with it, where a window switch took about half a second without it.
 
+### From the GNOME top bar
+
+`scripts/install-dory-gnome.sh` (on the host, after `build` and `fetch`) installs a GNOME extension and the user service
+`bline-dory2.service`, which runs `scripts/b390-dory2.sh serve` from this checkout. Log out and in once after installing.
+
+- **Super+J** opens a small question window from anywhere; the shortcut is in the extension's settings. A question asked
+  while the server is off starts it and waits for the model. Closing the window does not end an answer: a notification
+  says when it is there.
+- The top-bar menu starts and stops the server (also one started in a terminal), sets loops and thinking, and opens the
+  chat page. The server's log: `journalctl --user -u bline-dory2 -e`.
+- `~/.config/bline-dory2.env` holds the server's settings (`PACK`, `MODELS`, and `SERVE_ARGS` for more server arguments).
+- Another assistant (an agent, or Dory with tools) is a class in `gnome-extension/dory@sittkuma.github.io/assistants.js`;
+  its comment says what the window needs from it.
+
+Tested in GNOME Shell 50.1 against a mock server and a mock systemd (keyboard, answers, start, stop, failures); the parts
+without GNOME have `node tests/install/test-gnome-dory.mjs`.
+
 **Status:** runs on a Core Ultra X7 358H with 32 GB (Fedora, kernel 7.3.8): Q8_0 with `--dory-loop-draft 1`, a 65,536-token
 context and int4 KV wrote 400 tokens in 32.6 s, 12.3 tok/s with the short prompt included (one run,
 normal priority). With low priority, the 262,144-token context and int8 KV the same prompt ran at 11.9 tok/s

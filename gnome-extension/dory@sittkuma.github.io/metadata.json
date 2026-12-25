@@ -1,0 +1,9 @@
+{
+  "name": "Dory",
+  "description": "Ask a local Dory 2.0 model short questions from anywhere, and start and stop its B-Line server from the top bar.",
+  "uuid": "dory@sittkuma.github.io",
+  "settings-schema": "org.gnome.shell.extensions.dory",
+  "shell-version": ["47", "48", "49", "50", "51"],
+  "version": 1,
+  "url": "https://github.com/sittkuma/b-line"
+}
