@@ -2758,6 +2758,7 @@ void BatchEngine::loop() {
         kv_blocked = true;
         break;
       }
+      if (m_.max_loops() > 0) m_.set_loops(slot, r.params.loops);
       r.slot = slot;
       r.tier = tier;
       r.prefilled = static_cast<size_t>(start);
@@ -2884,6 +2885,7 @@ void BatchEngine::loop() {
         r->prompt_lps.resize(r->prompt.size());
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
       }
+      if (m_.max_loops() > 0) m_.set_loops(slot, r->params.loops);
       r->slot = slot;
       r->tier = tier;
       r->prefilled = static_cast<size_t>(start);

@@ -110,6 +110,14 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
   0.6). `serve --kv int4` takes 2.3 GiB off, `serve --context 65536` 4.6 GiB. Arguments
   after `serve` go to the server and win, e.g. `serve --context 131072` or `serve --dory-loops 1 --dory-loop-draft 0`
   (one loop instead of four: about twice the speed on B70, a weaker model). KV memory is slots x context.
+- `scripts/b390-dory2.sh ui` opens `scripts/ui/dory.html`, a small chat page for the running server: loops 1-4 and thinking
+  (off, efficient, full, with an optional limit) per message, instructions, images when the server runs with vision, and
+  the speed of every reply. It is one local file and talks to 127.0.0.1 only.
+- `"dory_loops": 1..4` in a request sets the loops of that request (up to `--dory-loops`; `/v1/models` reports the most as
+  `max_loops`). It needs `--slots 1`. One loop runs without self-drafting: the draft pass is that same single loop.
+- Dory's template knows three thinking modes: off (`"chat_template_kwargs": {"enable_thinking": false}`), efficient
+  (`"reasoning_effort": "medium"`) and full. Other efforts, `low` included, think in full. `serve` passes
+  `--thinking-budget 32768`, so a request can set its own limit with `"thinking_token_budget": N`.
 - `JOBS=N` before `build` sets the parallel jobs (default 4, for 32 GB of memory).
 - On an integrated GPU the engine reads trunk matrices over 4 MiB through L2, as for the models above;
   `XEN_DORY2_DENSE_STREAM=1` restores the discrete card's reads for a comparison.
