@@ -135,6 +135,10 @@ found in every run). "Split" = the split decode attention for Dory's three Q-hea
 | 16,088 tokens | 4, with drafts, split | 156 tok/s (103 s) | 9.2 tok/s |
 | 64,863 tokens | 1, before split | 255 tok/s (254 s) | 14.9 tok/s |
 
+**Benchmark:** `scripts/bench-dory.py --both-drafts` measures this machine: speed and long texts (16K, 32K, 65K tokens) for 1, 2
+and 4 loops with and without drafting, and 48 questions that the script checks itself. It starts and stops the server; stop
+yours first. An interrupted run carries on with `--out DIR`; `--quick` is a short version for a running server.
+
 ### From the GNOME top bar
 
 `scripts/install-dory-gnome.sh` (on the host, after `build` and `fetch`) installs a GNOME extension and the user service
