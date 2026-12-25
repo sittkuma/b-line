@@ -232,7 +232,7 @@ void vit_linear_cpu_fallback(int m, int n, int k, const float *a, int lda, const
           if (act == VitAct::gelu_erf) {
             v = 0.5f * v * (1.0f + std::erff(v * kInvSqrt2));
           } else if (act == VitAct::gelu_tanh) {
-            v = 0.5f * v * (1.0f + std::tanhf(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
+            v = 0.5f * v * (1.0f + std::tanh(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
           }
           if (rrow) v += rrow[c0 + c];
           orow[c0 + c] = v;

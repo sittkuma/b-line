@@ -82,6 +82,11 @@ class StepModel {
   virtual int lookup_seg_rows_max() const { return 0; }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
+  // Looped models: max_loops() > 0 = a request may choose 1..max_loops() passes over the recurrent core. set_loops comes right
+  // after the slot is placed, before its first prefill (0 = the model's own setting), and holds for the whole sequence. The
+  // cached states depend on the loops, so a model with a prefix cache must return 0 (nothing here keys the cache by them).
+  virtual int max_loops() const { return 0; }
+  virtual void set_loops(int slot, int loops) { (void)slot, (void)loops; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /

@@ -1,6 +1,8 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/rt/fabric.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <stdexcept>
 
@@ -12,6 +14,13 @@
 namespace xenithium {
 
 sycl::property_list Fabric::queue_props(bool profiling) {
+  // XEN_QUEUE_PRIORITY=low: the engine's work yields to other users of the GPU, e.g. the desktop an integrated GPU draws
+  const char *prio = std::getenv("XEN_QUEUE_PRIORITY");
+  if (prio && std::strcmp(prio, "low") == 0) {
+    using low = sycl::ext::oneapi::property::queue::priority_low;
+    if (profiling) return sycl::property_list{sycl::property::queue::in_order(), low(), sycl::property::queue::enable_profiling()};
+    return sycl::property_list{sycl::property::queue::in_order(), low()};
+  }
   if (profiling) return sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()};
   return sycl::property_list{sycl::property::queue::in_order()};
 }

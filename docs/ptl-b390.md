@@ -91,6 +91,68 @@ the tree widths 7 / 15 / 23 / 31 (33-58 tok/s greedy on four chat prompts). `--d
   p99, top-1 739/748. Against the CPU reference (`xenithium-muse-forward`, the INT4 checkpoint) it is 3.64e-3 with the
   switch and 3.36e-3 without, top-1 733 and 734 of 748.
 
+## Dory 2.0 (4B), with Podman (Fedora Silverblue and other immutable hosts)
+
+`scripts/b390-dory2.sh` builds the engine for the B390 in a container and serves Dory 2.0 from it. The host needs only
+`podman`, the `xe` kernel driver and `/dev/dri`: nothing is layered with rpm-ostree and no root is needed.
+
+```sh
+scripts/b390-dory2.sh check      # the host has a render node this user can open, and the xe driver
+scripts/b390-dory2.sh build      # the image localhost/bline-b390 (oneAPI, then the engine for ptl-h)
+scripts/b390-dory2.sh fetch      # Q8_0 (4.07 GiB) to ~/models/dory2-4b
+scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; Ctrl-C stops it
+```
+
+- `PACK=W4_G32-Q8` before `fetch` and `serve` picks the 2.69 GiB pack: less memory read per token, so faster, and less
+  exact (KL 0.04371 against 0.00078).
+- `serve` runs one slot, the full 262,144-token context and int8 KV, without self-drafting: about 8 GiB by calculation
+  (Q8_0 weights 4.1, KV 3.05, states and scratch 0.5). `serve --kv int4` takes 1.2 GiB off, `serve --context 65536` 2.3 GiB.
+  `serve --dory-loop-draft 1` turns self-drafting on: 3 GiB more for its own KV cache, a slower read of every prompt, and
+  faster writing with four loops only (table below). Arguments
+  after `serve` go to the server and win, e.g. `serve --context 131072` or `serve --dory-loops 1`
+  (one loop instead of four: about twice the speed on B70, a weaker model). KV memory is slots x context.
+- `serve --ui` also opens `scripts/ui/dory.html` once the server is ready, a small chat page: loops 1-4 and thinking
+  (off, efficient, full, with an optional limit) per message, instructions, images when the server runs with vision, and
+  the speed of every reply. It is one local file and talks to 127.0.0.1 only.
+- `"dory_loops": 1..4` in a request sets the loops of that request (up to `--dory-loops`; `/v1/models` reports the most as
+  `max_loops`). It needs `--slots 1`. One loop runs without self-drafting: the draft pass is that same single loop.
+- Dory's template knows three thinking modes: off (`"chat_template_kwargs": {"enable_thinking": false}`), efficient
+  (`"reasoning_effort": "medium"`) and full. Other efforts, `low` included, think in full. `serve` passes
+  `--thinking-budget 32768`, so a request can set its own limit with `"thinking_token_budget": N`.
+- `JOBS=N` before `build` sets the parallel jobs (default 4, for 32 GB of memory).
+- On an integrated GPU the engine reads trunk matrices over 4 MiB through L2, as for the models above;
+  `XEN_DORY2_DENSE_STREAM=1` restores the discrete card's reads for a comparison.
+
+- The B390 also draws the desktop, which can freeze for a moment while the model generates. `serve` therefore sets
+  `XEN_QUEUE_PRIORITY=low` (`XEN_QUEUE_PRIORITY=normal` before `serve` turns that off). On the laptop below the
+  desktop stayed responsive with it, where a window switch took about half a second without it.
+
+**Long prompts** (Q8_0, int8 KV, low priority, one run each; three codes hidden at 10 %, 50 % and 90 % of the text, all
+found in every run). "Split" = the split decode attention for Dory's three Q-heads per KV head, and for the verify step:
+
+| prompt | loops | reading | writing |
+| --- | --- | --- | --- |
+| 16,151 tokens | 4, with drafts, before split | 154 tok/s (105 s) | 4.9 tok/s |
+| 16,088 tokens | 4, with drafts, split | 156 tok/s (103 s) | 9.2 tok/s |
+| 64,863 tokens | 1, before split | 255 tok/s (254 s) | 14.9 tok/s |
+
+**Loops and drafting** (Q8_0, int8 KV, low priority; 48 questions, asked with drafting on; one run):
+
+| loops | questions right | fact pairs, 16K / 32K | drafts | writing, short / 16K / 32K tok/s | reading, 16K / 32K tok/s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 37 | 0/3, 0/3 | not used | 19.1 / 18.4 / 17.7 | 532 / 398 |
+| 2 | 43 | 2/3, 3/3 | off | 13.7 / 13.1 / 12.3 | 362 / 269 |
+| 2 | | 2/3, 3/3 | on | 13.7 / 11.9 / 10.8 | 217 / 160 |
+| 4 | 45 | 2/3, 3/3 | off | 8.7 / 8.3 / 7.9 | 220 / 163 |
+| 4 | | 2/3, 3/3 | on | 10.7 / 8.8 / 8.5 | 153 / 116 |
+
+None of six texts was the same letter for letter with and without drafting: the two ways round differently.
+
+**Status:** runs on a Core Ultra X7 358H with 32 GB (Fedora, kernel 7.3.8): Q8_0 with `--dory-loop-draft 1`, a 65,536-token
+context and int4 KV wrote 400 tokens in 32.6 s, 12.3 tok/s with the short prompt included (one run,
+normal priority). With low priority, the 262,144-token context and int8 KV the same prompt ran at 11.9 tok/s
+(one run; 10.0 for the first request after a start). Both runs sampled at temperature 1, so their texts and accepted drafts differ: not a clean comparison.
+
 ## Not supported yet
 
 - More than one slot has not been measured on B390.

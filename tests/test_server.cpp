@@ -1106,7 +1106,17 @@ class FakeModel final : public core::StepModel {
   // all, like the qwen38 adapter), the model's own picks except where a hash of the position says
   // wrong (so steps accept 0..depth drafts).
   int depth = 0;
+  // a looped model (StepModel::max_loops): one loop has no drafts, as dory2; set_loops on a used sequence is an error
+  int loops_max = 0, loops_cur = 0;
+  std::vector<int> loops_set;
+  int max_loops() const override { return loops_max; }
+  void set_loops(int s, int l) override {
+    if (!begun_.at(static_cast<size_t>(s)) || !hist_.at(static_cast<size_t>(s)).empty()) ++errors;
+    loops_cur = l > 0 ? l : loops_max;
+    loops_set.push_back(l);
+  }
   int draft_depth(int n) const override {
+    if (loops_max > 0 && loops_cur == 1) return 0;
     if (plain_from > 0 && n >= plain_from) return 0;  // plain from n sequences (the 27B's depth table)
     return depth <= 0 ? 0 : n <= 1 ? depth : std::min(depth, step_rows_at(n) / n - 1);
   }
@@ -5673,6 +5683,58 @@ void test_reasoning_wiring(const std::string &tokdir) {
   }
 }
 
+// "dory_loops": a request's loop count reaches the model before its first prompt token, the next request without one is back
+// at the default, one loop runs undrafted between drafted requests, and a value the server cannot honour is a 400.
+void test_loops(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  for (const int loops_max : {4, 0}) {
+    FakeModel fm(1, 4096, 16, kVocab);
+    fm.depth = 3;
+    fm.loops_max = loops_max;
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.model.max_loops = fm.max_loops();
+    bc.eos_ids = {-1};
+    bc.log_interval_s = 0;
+    core::BatchEngine be(fm, bc);
+    Running r;
+    start_server(r, be, tok, chat.get());
+    auto ask = [&](const std::string &extra, std::string &text) {
+      int st = 0;
+      const auto v = post(r.base + "/v1/chat/completions",
+                          "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0,\"max_tokens\":24" + extra + "}", &st);
+      text.clear();
+      if (st == 200) json::write(*v.get("choices"), text);
+      return st;
+    };
+    std::string plain, t;
+    json::Value m;
+    json::parse(xenithium::http::request("GET", r.base + "/v1/models/fake", "", 10).body, m);
+    const auto *ml = m.get("max_loops");
+    if (loops_max > 0) {
+      expect(ml && ml->num == 4, "server: /v1/models reports max_loops of a looped model");
+      expect(ask("", plain) == 200, "server: a request without dory_loops runs");
+      for (const char *x : {",\"dory_loops\":1", ",\"dory_loops\":3", "", ",\"dory_loops\":1", ",\"dory_loops\":4"})
+        expect(ask(x, t) == 200 && t == plain, std::string("server: the same tokens, drafted or not (") + x + ")");
+      expect(fm.loops_set == std::vector<int>({0, 1, 3, 0, 1, 4}), "server: every request sets its own loops, 0 without the field");
+      for (const char *x : {",\"dory_loops\":0", ",\"dory_loops\":5", ",\"dory_loops\":-1", ",\"dory_loops\":\"2\""})
+        expect(ask(x, t) == 400, std::string("server: refused with 400 (") + x + ")");
+      expect(fm.loops_set.size() == 6, "server: a refused request never reaches the model");
+    } else {
+      expect(!ml, "server: /v1/models has no max_loops without a looped model");
+      expect(ask(",\"dory_loops\":2", t) == 400, "server: dory_loops is a 400 where the model has no loops to choose");
+      expect(ask("", t) == 200 && fm.loops_set.empty(), "server: a model without loops is never asked to set them");
+    }
+    expect(fm.errors == 0, "server: loops: no model misuse (" + std::to_string(fm.errors) + ")");
+    r.srv->stop();
+    r.th.join();
+    be.stop();
+  }
+}
+
 // /health and /ping must return 503 until startup prefix-cache host-buffer pinning finishes, and any early
 // generation request must wait until all snapshot host buffers are pinned before running prefill.
 void test_health_readiness(const std::string &tokdir) {
@@ -7581,6 +7643,7 @@ int main() {
   test_context_error(dir);
   test_output_token_limit(dir);
   test_reasoning_wiring(dir);
+  test_loops(dir);
   test_images(dir);
   test_responses(dir);
   test_responses_tools(dir);

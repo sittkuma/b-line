@@ -25,6 +25,7 @@
 #include <tuple>
 
 #include "kernels.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/dory2/host_model.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
@@ -162,6 +163,10 @@ struct Model::Impl {
   ModelOptions opt;
   Config cfg;
   bool fast_linear = true;
+  int loops_now = 1;      // loops of the sequence on the slot: 1..opt.num_loops (Model::set_loops)
+  // one loop is the draft pass itself: drafting would only do the work twice
+  bool draft_on() const { return draft_enabled && loops_now > 1; }
+  bool l2_large = false;  // integrated GPU: trunk matrices over 4 MiB are read through L2
   bool profile_stages = false;
   StageProfile prof;
 
@@ -313,7 +318,7 @@ struct Model::Impl {
   using ExecGraph =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
   std::map<std::tuple<int, int, int>, std::unique_ptr<ExecGraph>> step_graphs;
-  // verify_graphs: (rows, split_bucket, graft_on) -> K=num_loops verify + spec_log + all-row logits
+  // verify_graphs: (rows, split_bucket, graft_on + 2 * loops) -> K=num_loops verify + spec_log + all-row logits
   std::map<std::tuple<int, int, int>, std::unique_ptr<ExecGraph>> verify_graphs;
   // draft_step_graphs: (split_bucket, compute_logits, record_log) -> K=1 single-token graph
   std::map<std::tuple<int, int, int>, std::unique_ptr<ExecGraph>> draft_graphs;
@@ -379,7 +384,9 @@ struct Model::Impl {
     gm.fmt = hm.fmt;
     gm.rows = hm.rows;
     gm.cols = hm.cols;
-    gm.stream_l2 = stream_l2;
+    // Integrated GPU (Arc B390): matrices over 4 MiB stay in L2, as arch::streamed_for does for the other engines
+    const size_t bytes = hm.q8.size() + hm.w4.size() + (hm.scale.size() + hm.bf16.size()) * 2;
+    gm.stream_l2 = stream_l2 && !(l2_large && bytes > arch::kStreamIgpuMaxBytes);
     const bool do_vnni = pack_vnni && fast_linear && (hm.rows % 16 == 0) && (hm.cols % 32 == 0);
     gm.vnni = do_vnni;
 
@@ -509,11 +516,15 @@ struct Model::Impl {
     }
     opt.draft_depth = std::clamp(opt.draft_depth, 1, kMaxSpecDepth);
     draft_enabled = opt.loop_draft && (opt.num_loops > 1);
+    loops_now = opt.num_loops;
 
     loader = std::make_unique<l0::Loader>(l0::Loader::open());
     std::vector<size_t> ranks = {static_cast<size_t>(opt.card)};
     fab = std::make_unique<Fabric>(*loader, ranks, /*profiling=*/false);
     q = &fab->compute(0);
+    // XEN_DORY2_DENSE_STREAM: unset = by card type, 1 = stream every trunk matrix past L2, 0 = none (same tokens either way)
+    opt.stream_l2 = env_flag("XEN_DORY2_DENSE_STREAM", opt.stream_l2);
+    l2_large = arch::card_integrated(fab->ze_device(0)) && !env_flag("XEN_DORY2_DENSE_STREAM", false);
     const auto &dev0 = fab->device(0);
     dev_info.name = dev0.get_info<sycl::info::device::name>();
     dev_info.memory_bytes = dev0.get_info<sycl::info::device::global_mem_size>();
@@ -1225,8 +1236,8 @@ struct Model::Impl {
       run_layer_batch(d_h, n_slots, li, 0, max_seq_hint, -1);
     }
 
-    for (int step = 0; step < opt.num_loops; ++step) {
-      const int row = Config::loop_table_row(opt.num_loops, step);
+    for (int step = 0; step < loops_now; ++step) {
+      const int row = Config::loop_table_row(loops_now, step);
       timed(prof.norm_seam, [&] {
         k_dory2_loop_entry(*q, d_state, d_h, seam_entry_norm,
                            seam_entry_scale + static_cast<size_t>(row) * H,
@@ -1244,7 +1255,7 @@ struct Model::Impl {
       });
     }
 
-    const int coda_row = Config::loop_table_row(opt.num_loops, opt.num_loops);
+    const int coda_row = Config::loop_table_row(loops_now, loops_now);
     for (int li = cfg.n_input_layers + cfg.n_recurrent_layers; li < cfg.layers; ++li) {
       if (graft_on && graft_layer == li) graft->apply_layer1_device(0, *q, d_state, n_slots);
       run_layer_batch(d_state, n_slots, li, 0, max_seq_hint, coda_row);
@@ -1289,6 +1300,13 @@ int Model::slots() const { return m_->opt.slots; }
 int Model::max_rows() const { return std::max(m_->opt.slots, Impl::kMaxSpecDepth + 1); }
 int Model::prefill_chunk() const { return m_->opt.batch; }
 
+int Model::max_loops() const { return m_->opt.slots == 1 ? m_->opt.num_loops : 0; }
+
+void Model::set_loops(int slot, int loops) {
+  if (slot != 0 || max_loops() == 0) return;
+  m_->loops_now = loops > 0 ? std::min(loops, m_->opt.num_loops) : m_->opt.num_loops;
+}
+
 void Model::begin(int slot) {
   if (slot < 0 || slot >= m_->opt.slots) throw std::runtime_error("dory2: slot out of range");
   m_->slot_pos[slot] = 0;
@@ -1314,13 +1332,13 @@ void Model::begin(int slot) {
 }
 
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
-  if (m_->draft_enabled) m_->flush_dirty_draft(slot);
+  if (m_->draft_on()) m_->flush_dirty_draft(slot);
   int off = 0;
   while (off < n) {
     const int chunk = std::min(m_->opt.batch, n - off);
     const bool last = (off + chunk == n) && (next < 0);
-    m_->forward_single(slot, tokens + off, chunk, m_->slot_pos[slot], m_->opt.num_loops, last, false, false, false);
-    if (m_->draft_enabled) {
+    m_->forward_single(slot, tokens + off, chunk, m_->slot_pos[slot], m_->loops_now, last, false, false, false);
+    if (m_->draft_on()) {
       m_->forward_single(slot, tokens + off, chunk, m_->draft_slot_pos[slot], 1, false, false, true, false);
       m_->draft_slot_pos[slot] += chunk;
     }
@@ -1328,8 +1346,8 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
     off += chunk;
   }
   if (next >= 0) {
-    m_->forward_single(slot, &next, 1, m_->slot_pos[slot], m_->opt.num_loops, true, false, false, false);
-    if (m_->draft_enabled) {
+    m_->forward_single(slot, &next, 1, m_->slot_pos[slot], m_->loops_now, true, false, false, false);
+    if (m_->draft_on()) {
       m_->forward_single(slot, &next, 1, m_->draft_slot_pos[slot], 1, false, false, true, false);
       m_->draft_slot_pos[slot] += 1;
     }
@@ -1338,14 +1356,14 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
 }
 
 void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {
-  if (m_->draft_enabled) m_->flush_dirty_draft(slot);
+  if (m_->draft_on()) m_->flush_dirty_draft(slot);
   std::vector<int32_t> all(tokens, tokens + n);
   if (next >= 0) all.push_back(next);
   std::vector<float> row_logits(static_cast<size_t>(m_->cfg.vocab));
   for (size_t i = 0; i < all.size(); ++i) {
     const int32_t tok = all[i];
-    m_->forward_single(slot, &tok, 1, m_->slot_pos[slot], m_->opt.num_loops, true, false, false, false);
-    if (m_->draft_enabled) {
+    m_->forward_single(slot, &tok, 1, m_->slot_pos[slot], m_->loops_now, true, false, false, false);
+    if (m_->draft_on()) {
       m_->forward_single(slot, &tok, 1, m_->draft_slot_pos[slot], 1, false, false, true, false);
       m_->draft_slot_pos[slot] += 1;
     }
@@ -1373,7 +1391,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
   bool any_vis = false;
   int max_seq = 0;
   for (int i = 0; i < n; ++i) {
-    if (m_->draft_enabled) m_->flush_dirty_draft(slots[i]);
+    if (m_->draft_on()) m_->flush_dirty_draft(slots[i]);
     m_->h_slot_ids[i] = slots[i];
     m_->h_slot_pos[i] = m_->slot_pos[slots[i]];
     m_->h_tokens[i] = tokens[i];
@@ -1394,7 +1412,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
   if (m_->profile_stages) m_->prof.reset_timers();
 
   if (m_->opt.graphs && !any_vis) {
-    const auto key = std::make_tuple(n, split_bucket(max_seq), graft_on ? 1 : 0);
+    const auto key = std::make_tuple(n, split_bucket(max_seq), (graft_on ? 1 : 0) + 2 * m_->loops_now);
     auto it = m_->step_graphs.find(key);
     if (it == m_->step_graphs.end()) {
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::modifiable> g(
@@ -1428,7 +1446,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
 
   for (int i = 0; i < n; ++i) {
     m_->slot_pos[slots[i]] += 1;
-    if (m_->draft_enabled) {
+    if (m_->draft_on()) {
       m_->run_draft_token_graphed(slots[i], tokens[i], m_->draft_slot_pos[slots[i]], /*log_idx=*/-1, /*compute_logits=*/false);
       m_->draft_slot_pos[slots[i]] += 1;
     }
@@ -1436,7 +1454,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
 }
 
 int Model::draft_depth(int sequences) const {
-  if (!m_->draft_enabled || sequences != 1) return 0;
+  if (!m_->draft_on() || sequences != 1) return 0;
   return m_->opt.draft_depth;
 }
 
@@ -1444,7 +1462,7 @@ bool Model::verifies_trees(std::span<const int>, std::span<const int>) const { r
 
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
   std::vector<int32_t> out;
-  if (!m_->draft_enabled || sequences != 1 || depth <= 0) return out;
+  if (!m_->draft_on() || sequences != 1 || depth <= 0) return out;
   m_->flush_dirty_draft(slot);
 
   const int d = std::min(depth, Impl::kMaxSpecDepth);
@@ -1484,7 +1502,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int
 }
 
 void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
-  if (!m_->draft_enabled || slot < 0 || slot >= m_->opt.slots) return;
+  if (!m_->draft_on() || slot < 0 || slot >= m_->opt.slots) return;
   m_->draft_noise[slot] = Impl::DraftNoise{key, pos, inv_t};
 }
 
@@ -1524,13 +1542,13 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
   m_->q->memcpy(m_->d_tokens, hm + 3, static_cast<size_t>(rows) * sizeof(int32_t));
 
   if (m_->opt.graphs && !has_vis) {
-    const auto key = std::make_tuple(rows, split_bucket(max_seq), graft_on ? 1 : 0);
+    const auto key = std::make_tuple(rows, split_bucket(max_seq), (graft_on ? 1 : 0) + 2 * m_->loops_now);
     auto it = m_->verify_graphs.find(key);
     if (it == m_->verify_graphs.end()) {
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::modifiable> g(
           m_->q->get_context(), m_->q->get_device());
       g.begin_recording(*m_->q);
-      m_->forward_single_dev_body(rows, m_->opt.num_loops, max_seq,
+      m_->forward_single_dev_body(rows, m_->loops_now, max_seq,
                                   /*compute_logits=*/true, /*all_row_logits=*/true,
                                   /*use_draft_cache=*/false, /*record_log=*/true, graft_on);
       g.end_recording(*m_->q);
@@ -1539,7 +1557,7 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
     }
     m_->q->ext_oneapi_graph(*it->second);
   } else {
-    m_->forward_single_dev_body(rows, m_->opt.num_loops, max_seq,
+    m_->forward_single_dev_body(rows, m_->loops_now, max_seq,
                                 /*compute_logits=*/!has_vis, /*all_row_logits=*/true,
                                 /*use_draft_cache=*/false, /*record_log=*/true, graft_on);
     if (has_vis) {
@@ -1553,7 +1571,7 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
 
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a) {
   std::vector<std::vector<int32_t>> next_drafts(a.size());
-  if (!m_->draft_enabled || a.size() != 1 || m_->last_verify_slot < 0) return next_drafts;
+  if (!m_->draft_on() || a.size() != 1 || m_->last_verify_slot < 0) return next_drafts;
   const size_t conv_slot_elems = static_cast<size_t>(m_->cfg.gdp_conv_dim()) * (m_->cfg.linear_conv_kernel_dim - 1);
   const size_t ssm_slot_elems = static_cast<size_t>(m_->cfg.linear_num_value_heads) *
                                 m_->cfg.linear_value_head_dim * m_->cfg.linear_key_head_dim;
@@ -1572,7 +1590,7 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
 
   // 2. Zero-recompute K=1 draft cache commit:
   //    Reuse exact draft_spec_logs[matched - 1] for all tokens already processed by first_drafts()!
-  if (m_->draft_enabled) {
+  if (m_->draft_on()) {
     int matched = 0;
     if (m_->draft_dirty[slot] && m_->draft_saved_pos[slot] == m_->last_verify_pos0) {
       const auto &dlast = m_->draft_last_tokens[slot];
