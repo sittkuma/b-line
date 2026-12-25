@@ -126,13 +126,14 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
   `XEN_QUEUE_PRIORITY=low` (`XEN_QUEUE_PRIORITY=normal` before `serve` turns that off). On the laptop below the
   desktop stayed responsive with it, where a window switch took about half a second without it.
 
-**Long prompts** (Q8_0, int8 KV, low priority, one run each, three codes hidden at 10 %, 50 % and 90 % of the text; all found
-in both runs), before the decode attention took Dory's three Q-heads per KV head and the split verify:
+**Long prompts** (Q8_0, int8 KV, low priority, one run each; three codes hidden at 10 %, 50 % and 90 % of the text, all
+found in every run). "Split" = the split decode attention for Dory's three Q-heads per KV head, and for the verify step:
 
 | prompt | loops | reading | writing |
 | --- | --- | --- | --- |
-| 16,151 tokens | 4, with drafts | 154 tok/s (105 s) | 4.9 tok/s |
-| 64,863 tokens | 1 | 255 tok/s (254 s) | 14.9 tok/s |
+| 16,151 tokens | 4, with drafts, before split | 154 tok/s (105 s) | 4.9 tok/s |
+| 16,088 tokens | 4, with drafts, split | 156 tok/s (103 s) | 9.2 tok/s |
+| 64,863 tokens | 1, before split | 255 tok/s (254 s) | 14.9 tok/s |
 
 ### From the GNOME top bar
 
