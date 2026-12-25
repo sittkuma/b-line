@@ -61,6 +61,7 @@ case $cmd in
   serve)
     check
     [[ -f $MODELS/$PACK/config.json ]] || die "no model in $MODELS/$PACK (run: PACK=$PACK $0 fetch)"
+    export XEN_QUEUE_PRIORITY=${XEN_QUEUE_PRIORITY:-low}  # the B390 also draws the desktop
     envs=()
     while IFS= read -r v; do envs+=(-e "$v"); done < <(compgen -e | grep '^XEN_' || true)
     exec podman run --rm --init --name bline-dory2 --network host --security-opt label=disable \
