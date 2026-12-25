@@ -120,8 +120,8 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
 
 **Status:** runs on a Core Ultra X7 358H with 32 GB (Fedora, kernel 7.3.8): Q8_0 with `--dory-loop-draft 1`, a 65,536-token
 context and int4 KV wrote 400 tokens in 32.6 s, 12.3 tok/s with the short prompt included (one run,
-normal priority). With low priority, the 262,144-token context and int8 KV the same prompt ran at 10.0 tok/s (one run; steps
-of 303-344 ms median). Both runs sampled at temperature 1, so their texts and accepted drafts differ: not a clean comparison.
+normal priority). With low priority, the 262,144-token context and int8 KV the same prompt ran at 11.9 tok/s
+(one run; 10.0 for the first request after a start). Both runs sampled at temperature 1, so their texts and accepted drafts differ: not a clean comparison.
 
 ## Not supported yet
 
