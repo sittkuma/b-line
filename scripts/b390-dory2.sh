@@ -65,7 +65,7 @@ case $cmd in
     while IFS= read -r v; do envs+=(-e "$v"); done < <(compgen -e | grep '^XEN_' || true)
     exec podman run --rm --init --name bline-dory2 --network host --security-opt label=disable \
       --device /dev/dri --group-add keep-groups -v "$MODELS:/models:ro" ${envs[@]+"${envs[@]}"} "$IMAGE" \
-      build/xenithium-server --model "/models/$PACK" --tp 1 --card 0 --slots 1 --context 65536 --kv int4 \
+      build/xenithium-server --model "/models/$PACK" --tp 1 --card 0 --slots 1 --context 262144 --kv int8 \
       --dory-loop-draft 1 --host 127.0.0.1 --port "$PORT" "$@"
     ;;
   *) sed -n '2,11p' "$0" >&2; exit 2 ;;

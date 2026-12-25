@@ -105,7 +105,9 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
 
 - `PACK=W4_G32-Q8` before `fetch` and `serve` picks the 2.69 GiB pack: less memory read per token, so faster, and less
   exact (KL 0.04371 against 0.00078).
-- `serve` runs one slot, a 65,536-token context, int4 KV and `--dory-loop-draft 1` (lossless self-drafting). Arguments
+- `serve` runs one slot, the full 262,144-token context, int8 KV and `--dory-loop-draft 1` (lossless self-drafting):
+  about 11 GiB by calculation (Q8_0 weights 4.1, KV 6.1 of which half is the draft pass's own cache, states and scratch
+  0.6). `serve --kv int4` takes 2.3 GiB off, `serve --context 65536` 4.6 GiB. Arguments
   after `serve` go to the server and win, e.g. `serve --context 131072` or `serve --dory-loops 1 --dory-loop-draft 0`
   (one loop instead of four: about twice the speed on B70, a weaker model). KV memory is slots x context.
 - `JOBS=N` before `build` sets the parallel jobs (default 4, for 32 GB of memory).
