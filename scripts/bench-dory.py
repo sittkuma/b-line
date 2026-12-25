@@ -10,8 +10,8 @@ What it measures:
   speed       a 400-token answer to a short prompt
   questions   48 with one right answer each, made up from a fixed seed and checked by the script: word problems, ordering,
               tracking, reading code, following instructions, general knowledge (English and German)
-  long texts  five codes hidden at 10, 30, 50, 70 and 90 % of a text, two facts far apart that must be combined, and how
-              fast the text is read and the answer written
+  long texts  five codes hidden at 10, 30, 50, 70 and 90 % of a text, three pairs of facts far apart that must be combined,
+              and how fast the text is read and the answer written
   drafting    must not change an answer, only the speed: the answers with and without are compared
 
 Every setting gets the same prompts, at temperature 0. Results: DIR/results.jsonl (one line per measurement, written at
@@ -241,10 +241,10 @@ def instructions(r, i):
 
 
 KNOWLEDGE = [
-    ("What is the capital of Australia?", ["Canberra"]), ("Welches Element hat das chemische Symbol Na?", ["Natrium"]),
+    ("What is the capital of Australia?", ["Canberra"]), ("Welches Element hat das chemische Symbol Na?", ["Natrium", "Sodium"]),
     ("Which planet of the solar system is the largest?", ["Jupiter"]), ("In welchem Jahr fiel die Berliner Mauer?", ["1989"]),
     ("Who wrote the novel \"Pride and Prejudice\"?", ["Austen"]), ("Wie heisst der längste Fluss, der durch Deutschland fliesst?", ["Donau"]),
-    ("How many bones does an adult human body usually have?", ["206"]), ("Welcher Planet ist der Sonne am nächsten?", ["Merkur"]),
+    ("How many bones does an adult human body usually have?", ["206"]), ("Welcher Planet ist der Sonne am nächsten?", ["Merkur", "Mercury"]),
 ]
 
 
@@ -274,6 +274,7 @@ WHAT = "an old lamp,the wooden boat,a stack of letters,the garden gate,a copper 
 WHERE = "near the harbour,behind the mill,on the hill,in the market square,beside the canal,under the bridge,at the railway station,in the attic".split(",")
 WHEN = "before breakfast,after the storm,late in the evening,during the festival,on a quiet Sunday,while it snowed,just after noon".split(",")
 COLOURS = ["blue", "green", "yellow", "white", "red"]
+CHESTS = ["gold", "silver", "copper"]
 
 
 def filler(r, n):
@@ -281,28 +282,34 @@ def filler(r, n):
 
 
 def long_text(tokens, per_sentence):
-    """A prompt of about that many tokens, the codes by colour, and the town that two facts together give."""
+    """A prompt of about that many tokens, the codes by colour, and per chest the town that two facts give."""
     r = random.Random(SEED + tokens)
     lines = filler(r, int((tokens - 330) / per_sentence))
     codes = {c: str(r.randint(100000, 999999)) for c in COLOURS}
-    keeper, other = r.sample(["Marta", "Oskar", "Ingrid", "Pavel"], 2)
-    town, wrong = r.sample(["Bremen", "Lisbon", "Oslo", "Verona"], 2)
+    keepers = r.sample(["Marta", "Oskar", "Ingrid", "Pavel", "Lucia"], 5)
+    home = dict(zip(keepers, r.sample(["Bremen", "Lisbon", "Oslo", "Verona", "Dublin"], 5)))
+    towns = {c: home[k] for c, k in zip(CHESTS, keepers)}  # the last two keep no chest: decoys
     facts = [(d, "The secret code for the %s vault is %s." % (c, codes[c])) for d, c in zip(DEPTHS, COLOURS)]
-    facts += [(20, "The key of the silver chest is kept by %s." % keeper), (60, "%s lives in %s." % (other, wrong)),
-              (80, "%s lives in %s." % (keeper, town))]
+    facts += [(d, "The key of the %s chest is kept by %s." % (c, k)) for d, c, k in zip((15, 45, 25), CHESTS, keepers)]
+    facts += [(d, "%s lives in %s." % (k, home[k])) for d, k in zip((75, 85, 65, 55, 35), keepers)]
     n = len(lines)
     for depth, fact in sorted(facts, reverse=True):
         lines.insert(n * depth // 100, fact)
     return ("Read this text carefully.\n\n" + " ".join(lines) + "\n\nThe text gives secret codes for the blue, green, yellow, "
-            "white and red vaults. First list the five codes, one per line, as colour: code. Then write one line \"Town: \" with "
-            "the town in which the keeper of the key of the silver chest lives. Then describe in about 120 words what kind of "
-            "things happen in the text.", codes, town)
+            "white and red vaults. First list the five codes, one per line, as colour: code. The text also says who keeps the key of "
+            "the gold, the silver and the copper chest, and where these people live. Write one line for each chest: chest: name of the "
+            "keeper, town. Then describe in about 120 words what kind of things happen in the text.", codes, towns)
 
 
-def grade_long(answer, codes, town):
+def grade_long(answer, codes, towns):
+    """Which codes are there, and for which chests its own line names the right town and no other."""
     found = [bool(re.search(r"%s\W+(?:vault\W+)?(?:code\W+)?(?:is\W+)?%s\b" % (c, codes[c]), answer, re.I)) for c in COLOURS]
-    said = re.search(r"town\W+(\w+)", answer, re.I)
-    return found, bool(said) and said.group(1).lower() == town.lower()
+    every = ["Bremen", "Lisbon", "Oslo", "Verona", "Dublin"]
+    combined = []
+    for chest in CHESTS:
+        line = next((l for l in answer.splitlines() if re.search(r"^\W*(?:the\s+)?%s\b" % chest, l, re.I)), "")
+        combined.append([t for t in every if re.search(r"\b%s\b" % t, line, re.I)] == [towns[chest]])
+    return found, combined
 
 
 # ---- running and reporting ------------------------------------------------------------------------------------------
@@ -363,7 +370,7 @@ def measure(server, results, args, contexts, loops, drafts, quality):
             right = 0
             for i, (kind, text, check, want) in enumerate(QUESTIONS):
                 if todo("question", args.thinking, k, i):
-                    row = server.ask(text, k, 400 if args.thinking == "off" else 4096, args.thinking)
+                    row = server.ask(text, k, 900 if args.thinking == "off" else 4096, args.thinking)
                     results.add(("question", args.thinking, k, i), {**row, "kind": kind, "right": bool(check(row["answer"])),
                                                                     "question": text, "wanted": want})
                 right += results.get("question", args.thinking, k, i)["right"]
@@ -373,12 +380,12 @@ def measure(server, results, args, contexts, loops, drafts, quality):
             if not todo("long", d, k, c):
                 continue
             print("   %6d tokens: reading ..." % c, end="", flush=True)
-            text, codes, town = long_text(c, args.per_sentence)
-            row = server.ask(text, k, 400, "off")
-            found, hop = grade_long(row["answer"], codes, town)
-            results.add(("long", d, k, c), {**row, "found": found, "combined": hop})
-            print("\r   %6d tokens: read at %.0f tok/s (%.0f s), wrote at %s tok/s, codes %d/5, combined facts %s"
-                  % (row["prompt_tokens"], row["read_tps"], row["wait_s"], row["write_tps"], sum(found), "yes" if hop else "no"), flush=True)
+            text, codes, towns = long_text(c, args.per_sentence)
+            row = server.ask(text, k, 450, "off")
+            found, combined = grade_long(row["answer"], codes, towns)
+            results.add(("long", d, k, c), {**row, "found": found, "combined": combined, "wanted": towns})
+            print("\r   %6d tokens: read at %.0f tok/s (%.0f s), wrote at %s tok/s, codes %d/5, combined facts %d/3"
+                  % (row["prompt_tokens"], row["read_tps"], row["wait_s"], row["write_tps"], sum(found), sum(combined)), flush=True)
         report(results, args)
 
 
@@ -406,6 +413,9 @@ def report(results, args):
             low, high = margin(right, len(mine))
             cells = ["%d/%d" % (sum(v["right"] for v in mine if v["kind"] == x), sum(v["kind"] == x for v in mine)) for x in kinds]
             out.append("| %d | %s | %d/%d | %d-%d %% | %s |" % (k, t, right, len(mine), low, high, " | ".join(cells)))
+        cut = sum(v["cut"] for key, v in rows.items() if key[0] == "question")
+        if cut:
+            out += ["", "%d answers were cut off at the length limit; they count as wrong unless the answer was there already." % cut]
         out += ["", "Ranges that overlap a lot mean these questions cannot tell the settings apart."]
     long_rows = sorted((k for k in rows if k[0] == "long"), key=lambda k: (k[3], k[2], k[1]))
     if long_rows:
@@ -414,9 +424,9 @@ def report(results, args):
         for key in long_rows:
             v = rows[key]
             missed = [str(x) + " %" for x, f in zip(DEPTHS, v["found"]) if not f]
-            out.append("| %d | %d | %s | %.0f | %.0f | %s | %d/5%s | %s |" % (
+            out.append("| %d | %d | %s | %.0f | %.0f | %s | %d/5%s | %d/3 |" % (
                 v["prompt_tokens"], key[2], drafts(key[1], key[2]), v["read_tps"], v["wait_s"], v["write_tps"], sum(v["found"]),
-                " (missed at %s)" % ", ".join(missed) if missed else "", "yes" if v["combined"] else "no"))
+                " (missed at %s)" % ", ".join(missed) if missed else "", sum(v["combined"])))
     pairs = [(k, (k[0], "off") + k[2:]) for k in rows if k[0] in ("speed", "long") and k[1] == "on" and k[2] > 1]
     pairs = [(a, b) for a, b in pairs if b in rows]
     if pairs:
@@ -450,12 +460,19 @@ def self_test():
     animals, a_json, sentence, letters = [q[2] for q in qs if q[0] == "instructions"][:4]
     count = int(re.search(r"exactly (\d)", [q[1] for q in qs if q[0] == "instructions"][0]).group(1))
     assert animals("\n".join(["CAT"] * count)) and not animals("\n".join(["CAT"] * (count + 1))) and not animals("\n".join(["Cat"] * count))
-    text, codes, town = long_text(4000, 15.5)
+    assert is_word("Natrium", "Sodium")("Answer: Sodium")
+    text, codes, towns = long_text(4000, 15.5)
     assert all(c in text for c in codes.values()) and [round(100 * text.index(codes[c]) / len(text) / 10) * 10 for c in COLOURS] == list(DEPTHS)
-    good = "\n".join("- **%s**: %s" % (c.title(), codes[c]) for c in COLOURS) + "\n**Town:** " + town
-    assert grade_long(good, codes, town) == ([True] * 5, True)
-    swapped = good.replace(codes["blue"], "x").replace(codes["red"], codes["blue"]).replace("x", codes["red"])
-    assert grade_long(swapped, codes, "Paris") == ([False, True, True, True, False], False)
+    for chest in CHESTS:
+        keeper = re.search(r"%s chest is kept by (\w+)\." % chest, text).group(1)
+        assert "%s lives in %s." % (keeper, towns[chest]) in text
+    head = "\n".join("- **%s**: %s" % (c.title(), codes[c]) for c in COLOURS)
+    good = head + "".join("\n**%s chest:** Name, %s" % (c.title(), towns[c]) for c in CHESTS)
+    assert grade_long(good, codes, towns) == ([True] * 5, [True] * 3)
+    turned = dict(zip(CHESTS, [towns[c] for c in CHESTS[1:] + CHESTS[:1]]))
+    assert grade_long(good, codes, turned)[1] == [False] * 3
+    swapped = head.replace(codes["blue"], "x").replace(codes["red"], codes["blue"]).replace("x", codes["red"])
+    assert grade_long(swapped, codes, towns) == ([False, True, True, True, False], [False] * 3)
     print("bench-dory: the checks work")
 
 
