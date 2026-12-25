@@ -126,6 +126,15 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
   `XEN_QUEUE_PRIORITY=low` (`XEN_QUEUE_PRIORITY=normal` before `serve` turns that off). On the laptop below the
   desktop stayed responsive with it, where a window switch took about half a second without it.
 
+**Long prompts** (Q8_0, int8 KV, low priority, one run each; three codes hidden at 10 %, 50 % and 90 % of the text, all
+found in every run). "Split" = the split decode attention for Dory's three Q-heads per KV head, and for the verify step:
+
+| prompt | loops | reading | writing |
+| --- | --- | --- | --- |
+| 16,151 tokens | 4, with drafts, before split | 154 tok/s (105 s) | 4.9 tok/s |
+| 16,088 tokens | 4, with drafts, split | 156 tok/s (103 s) | 9.2 tok/s |
+| 64,863 tokens | 1, before split | 255 tok/s (254 s) | 14.9 tok/s |
+
 **Status:** runs on a Core Ultra X7 358H with 32 GB (Fedora, kernel 7.3.8): Q8_0 with `--dory-loop-draft 1`, a 65,536-token
 context and int4 KV wrote 400 tokens in 32.6 s, 12.3 tok/s with the short prompt included (one run,
 normal priority). With low priority, the 262,144-token context and int8 KV the same prompt ran at 11.9 tok/s
