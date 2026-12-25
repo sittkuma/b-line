@@ -83,7 +83,7 @@ case $cmd in
     exec podman run --rm --init --name bline-dory2 --network host --security-opt label=disable \
       --device /dev/dri --group-add keep-groups -v "$MODELS:/models:ro" ${envs[@]+"${envs[@]}"} "$IMAGE" \
       build/xenithium-server --model "/models/$PACK" --tp 1 --card 0 --slots 1 --context 262144 --kv int8 \
-      --dory-loop-draft 1 --thinking-budget 32768 --host 127.0.0.1 --port "$PORT" ${args[@]+"${args[@]}"}
+      --dory-loop-draft 0 --thinking-budget 32768 --host 127.0.0.1 --port "$PORT" ${args[@]+"${args[@]}"}
     ;;
   *) sed -n '2,13p' "$0" >&2; exit 2 ;;
 esac
