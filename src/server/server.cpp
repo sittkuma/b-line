@@ -1223,6 +1223,10 @@ struct Server::Impl final : core::EventSink {
         json::write_string(def, s);
       }
     }
+    if (m.max_loops > 0) {  // a looped model: what a request's "dory_loops" may be (1..this; the default is this)
+      s += ",\"max_loops\":";
+      append_int(s, m.max_loops);
+    }
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
     // slot owns max_model_len tokens. slots 0 (a stub without a limit): no slot or pool fields.
@@ -1554,6 +1558,13 @@ struct Server::Impl final : core::EventSink {
     if (present) {
       sp.has_seed = true;
       sp.seed = static_cast<uint64_t>(iv);
+    }
+    if (!read_int(r, "dory_loops", iv, present, err)) return false;
+    if (present) {
+      const int most = engine.model().max_loops;
+      if (most <= 0) return err = {400, "dory_loops: this server has no loop choice (a looped model with --slots 1 does)", "BadRequestError", "dory_loops"}, false;
+      if (iv < 1 || iv > most) return err = {400, "dory_loops must be 1.." + std::to_string(most), "BadRequestError", "dory_loops"}, false;
+      sp.loops = static_cast<int32_t>(iv);
     }
     if (!read_bool(r, "ignore_eos", sp.ignore_eos, err)) return false;
     if (!read_logit_bias(r, tok.vocab_size(), sp.logit_bias, err)) return false;

@@ -6,6 +6,7 @@
 #   scripts/b390-dory2.sh build                 build the image, kernels compiled for ptl-h
 #   scripts/b390-dory2.sh fetch                 download the model pack
 #   scripts/b390-dory2.sh serve [server args]   serve on 127.0.0.1; extra arguments go last, so they win
+#   scripts/b390-dory2.sh ui                    open the chat page (scripts/ui/dory.html) in the browser
 #
 # Settings (environment): PACK=Q8_0|W4_G32-Q8 [Q8_0], MODELS=DIR [~/models/dory2-4b], PORT [8000], JOBS [4],
 # IMAGE [localhost/bline-b390]. XEN_* variables that are set are passed to the server.
@@ -37,7 +38,7 @@ check() {
 
 cmd=${1:-}
 [[ $# -eq 0 ]] || shift
-[[ $cmd == check ]] || command -v podman >/dev/null || die "podman not found (run this on the host, not in a toolbox)"
+[[ $cmd == check || $cmd == ui ]] || command -v podman >/dev/null || die "podman not found (run this on the host, not in a toolbox)"
 case $cmd in
   check) check ;;
   build)
@@ -67,7 +68,13 @@ case $cmd in
     exec podman run --rm --init --name bline-dory2 --network host --security-opt label=disable \
       --device /dev/dri --group-add keep-groups -v "$MODELS:/models:ro" ${envs[@]+"${envs[@]}"} "$IMAGE" \
       build/xenithium-server --model "/models/$PACK" --tp 1 --card 0 --slots 1 --context 262144 --kv int8 \
-      --dory-loop-draft 1 --host 127.0.0.1 --port "$PORT" "$@"
+      --dory-loop-draft 1 --thinking-budget 32768 --host 127.0.0.1 --port "$PORT" "$@"
     ;;
-  *) sed -n '2,11p' "$0" >&2; exit 2 ;;
+  ui)
+    page="file://$PWD/scripts/ui/dory.html"
+    [[ $PORT == 8000 ]] || page+="?server=http://127.0.0.1:$PORT"
+    echo "b390-dory2: $page"
+    xdg-open "$page" || die "no browser opened: open that address yourself"
+    ;;
+  *) sed -n '2,12p' "$0" >&2; exit 2 ;;
 esac

@@ -74,6 +74,8 @@ class Model final : public core::StepModel {
   int prefill_chunk() const override;
 
   void begin(int slot) override;
+  int max_loops() const override;  // --dory-loops, with one slot (a step runs its slots together, with one loop count)
+  void set_loops(int slot, int loops) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;
