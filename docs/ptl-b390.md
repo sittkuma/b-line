@@ -114,7 +114,11 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
 - On an integrated GPU the engine reads trunk matrices over 4 MiB through L2, as for the models above;
   `XEN_DORY2_DENSE_STREAM=1` restores the discrete card's reads for a comparison.
 
-**Status:** Dory 2.0 has not been run on a B390 yet; no speed is claimed here.
+- The B390 also draws the desktop, which can freeze for a moment while the model generates. `serve` therefore sets
+  `XEN_QUEUE_PRIORITY=low` (`XEN_QUEUE_PRIORITY=normal` before `serve` turns that off); its effect is not measured yet.
+
+**Status:** runs on a Core Ultra X7 358H with 32 GB (Fedora, kernel 7.3.8): Q8_0 with `--dory-loop-draft 1`, a 65,536-token
+context and int4 KV wrote 400 tokens in 32.6 s, 12.3 tok/s with the short prompt included (one run).
 
 ## Not supported yet
 
