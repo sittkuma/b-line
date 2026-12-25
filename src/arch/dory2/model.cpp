@@ -25,6 +25,7 @@
 #include <tuple>
 
 #include "kernels.hpp"
+#include "xenithium/arch/common/dense_hint.hpp"
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/dory2/host_model.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
@@ -162,6 +163,7 @@ struct Model::Impl {
   ModelOptions opt;
   Config cfg;
   bool fast_linear = true;
+  bool l2_large = false;  // integrated GPU: trunk matrices over 4 MiB are read through L2
   bool profile_stages = false;
   StageProfile prof;
 
@@ -379,7 +381,9 @@ struct Model::Impl {
     gm.fmt = hm.fmt;
     gm.rows = hm.rows;
     gm.cols = hm.cols;
-    gm.stream_l2 = stream_l2;
+    // Integrated GPU (Arc B390): matrices over 4 MiB stay in L2, as arch::streamed_for does for the other engines
+    const size_t bytes = hm.q8.size() + hm.w4.size() + (hm.scale.size() + hm.bf16.size()) * 2;
+    gm.stream_l2 = stream_l2 && !(l2_large && bytes > arch::kStreamIgpuMaxBytes);
     const bool do_vnni = pack_vnni && fast_linear && (hm.rows % 16 == 0) && (hm.cols % 32 == 0);
     gm.vnni = do_vnni;
 
@@ -514,6 +518,9 @@ struct Model::Impl {
     std::vector<size_t> ranks = {static_cast<size_t>(opt.card)};
     fab = std::make_unique<Fabric>(*loader, ranks, /*profiling=*/false);
     q = &fab->compute(0);
+    // XEN_DORY2_DENSE_STREAM: unset = by card type, 1 = stream every trunk matrix past L2, 0 = none (same tokens either way)
+    opt.stream_l2 = env_flag("XEN_DORY2_DENSE_STREAM", opt.stream_l2);
+    l2_large = arch::card_integrated(fab->ze_device(0)) && !env_flag("XEN_DORY2_DENSE_STREAM", false);
     const auto &dev0 = fab->device(0);
     dev_info.name = dev0.get_info<sycl::info::device::name>();
     dev_info.memory_bytes = dev0.get_info<sycl::info::device::global_mem_size>();

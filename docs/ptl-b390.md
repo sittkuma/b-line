@@ -91,6 +91,29 @@ the tree widths 7 / 15 / 23 / 31 (33-58 tok/s greedy on four chat prompts). `--d
   p99, top-1 739/748. Against the CPU reference (`xenithium-muse-forward`, the INT4 checkpoint) it is 3.64e-3 with the
   switch and 3.36e-3 without, top-1 733 and 734 of 748.
 
+## Dory 2.0 (4B), with Podman (Fedora Silverblue and other immutable hosts)
+
+`scripts/b390-dory2.sh` builds the engine for the B390 in a container and serves Dory 2.0 from it. The host needs only
+`podman`, the `xe` kernel driver and `/dev/dri`: nothing is layered with rpm-ostree and no root is needed.
+
+```sh
+scripts/b390-dory2.sh check      # the host has a render node this user can open, and the xe driver
+scripts/b390-dory2.sh build      # the image localhost/bline-b390 (oneAPI, then the engine for ptl-h)
+scripts/b390-dory2.sh fetch      # Q8_0 (4.07 GiB) to ~/models/dory2-4b
+scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; Ctrl-C stops it
+```
+
+- `PACK=W4_G32-Q8` before `fetch` and `serve` picks the 2.69 GiB pack: less memory read per token, so faster, and less
+  exact (KL 0.04371 against 0.00078).
+- `serve` runs one slot, a 65,536-token context, int4 KV and `--dory-loop-draft 1` (lossless self-drafting). Arguments
+  after `serve` go to the server and win, e.g. `serve --context 131072` or `serve --dory-loops 1 --dory-loop-draft 0`
+  (one loop instead of four: about twice the speed on B70, a weaker model). KV memory is slots x context.
+- `JOBS=N` before `build` sets the parallel jobs (default 4, for 32 GB of memory).
+- On an integrated GPU the engine reads trunk matrices over 4 MiB through L2, as for the models above;
+  `XEN_DORY2_DENSE_STREAM=1` restores the discrete card's reads for a comparison.
+
+**Status:** Dory 2.0 has not been run on a B390 yet; no speed is claimed here.
+
 ## Not supported yet
 
 - More than one slot has not been measured on B390.
