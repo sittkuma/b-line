@@ -62,7 +62,7 @@ STEPS = "\n\nThink step by step, but briefly. End with one line: Answer: <%s>"
 # ---- getting the questions ------------------------------------------------------------------------------------------
 
 def fetch(url):
-    for wait in (2, 5, 15, 30, None):
+    for wait in (2, 5, 15, 30, 60, 60, None):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "dory-eval"}), timeout=60) as r:
                 return r.read().decode()
@@ -278,7 +278,7 @@ def code_in(text):
 # ---- the tests ------------------------------------------------------------------------------------------------------
 # A question: {"q": the prompt, "check": f(answer) -> bool, "max": tokens, "group": a part of the test, "want": for reading}
 
-def choices(question, options, want, note, group="", most=12):
+def choices(question, options, want, note, group="", most=200):
     text = question.strip() + "\n\n" + "\n".join("%s) %s" % (l, str(o).strip()) for l, o in zip(LETTERS, options)) + "\n\n" + note
     return {"q": text, "check": lambda a, w=LETTERS[want]: letter_in(a) == w, "max": most, "group": group, "want": LETTERS[want]}
 
@@ -290,7 +290,7 @@ def maths():
     for r in rows("HuggingFaceH4/MATH-500", "default", "test", 500):
         want = r["answer"].replace("\\!", "").replace(",", "")
         if re.fullmatch(r"-?\d+(\.\d+)?", want):
-            yield {"q": r["problem"] + STEPS % "the number", "check": lambda a, w=want: same_number(a, w), "max": 1500,
+            yield {"q": r["problem"] + STEPS % "the number", "check": lambda a, w=want: same_number(a, w), "max": 2500,
                    "group": "level %s" % r["level"], "want": want}
 
 
@@ -302,16 +302,16 @@ def logic():
         for part, name in data:
             r = part[i]
             if r["target"].startswith("("):
-                yield {"q": r["input"] + STEPS % "the letter", "check": lambda a, w=r["target"][1]: letter_in(a) == w, "max": 1000,
+                yield {"q": r["input"] + STEPS % "the letter", "check": lambda a, w=r["target"][1]: letter_in(a) == w, "max": 2500,
                        "group": name, "want": r["target"]}
             else:
                 yield {"q": r["input"] + STEPS % "Yes or No", "check": lambda a, w=r["target"]: bool(re.match(r"\W*%s\b" % w, (
-                    re.findall(r"answer\W*:\s*(.+)", a, re.I) or [""])[-1], re.I)), "max": 1000, "group": name, "want": r["target"]}
+                    re.findall(r"answer\W*:\s*(.+)", a, re.I) or [""])[-1], re.I)), "max": 2500, "group": name, "want": r["target"]}
 
 
 def expert_knowledge():
     for r in rows("TIGER-Lab/MMLU-Pro", "default", "test", MOST):
-        yield choices(r["question"], r["options"], r["answer_index"], (STEPS % "the letter").strip(), r["category"], 1000)
+        yield choices(r["question"], r["options"], r["answer_index"], (STEPS % "the letter").strip(), r["category"], 2500)
 
 
 def school_science():
@@ -425,7 +425,7 @@ def measure(server, item, loops, thinking):
             "right": bool(item["check"](got["answer"]))}
 
 
-def report(rows_, loops, thinking, about, out):
+def report(rows_, loops, thinking, about, out, missing=()):
     mine = [r for r in rows_.values() if r["key"][:2] == [thinking, loops]]
     lines_ = ["# What Dory 2.0 is good at", "", "%s, %s, %d loop%s, thinking %s, %d questions" % (
         datetime.date.today(), about, loops, "" if loops == 1 else "s", thinking, len(mine)), ""]
@@ -446,6 +446,13 @@ def report(rows_, loops, thinking, about, out):
     lines_ += ["", "The verdict takes guessing out: 0 is what guessing gives and 100 everything right; good is from 75, fair from 50, weak from 20. "
                "The published scores come from other prompts and the whole tests: a rough comparison only. Test questions like these are "
                "widely used and parts of them may have been in the training data, which makes a score look better than new questions would."]
+    cut = sum(r["cut"] for r in mine)
+    if cut:
+        lines_ += ["", "%d answer%s hit the length limit, which nearly always counts as wrong." % (cut, "" if cut == 1 else "s")]
+    asked = {t[1] for t in table}
+    missing = [m for m in missing if m not in asked]
+    if missing:
+        lines_ += ["", "**Left out, their questions or tools could not be fetched:** %s." % ", ".join(missing)]
     groups = []
     for t in table:
         by = {}
@@ -520,13 +527,16 @@ def main():
         sys.exit("No server at %s. Start it first (top bar: Start Server, or scripts/b390-dory2.sh serve)." % args.url)
     if model.get("max_loops", 0) < args.loops:
         sys.exit("This server cannot set %d loops per request (max_loops is %d)." % (args.loops, model.get("max_loops", 0)))
+    missing = []
     if "code" in wanted:
         if not shutil.which("podman"):
             print("no Podman here: the code test is left out (it runs what the model writes only in a container)")
             wanted.remove("code")
+            missing.append("code")
         elif subprocess.run(["podman", "image", "exists", SANDBOX], check=False).returncode and subprocess.run(["podman", "pull", "-q", SANDBOX], check=False).returncode:
             print("the container image for the code test could not be fetched: the test is left out")
             wanted.remove("code")
+            missing.append("code")
     args.out = os.path.expanduser(args.out or "~/dory-eval/" + time.strftime("%Y-%m-%d-%H%M"))
     os.makedirs(args.out, exist_ok=True)
     results = bench.Results(args.out)
@@ -539,6 +549,7 @@ def main():
                 items[name] = [q for q, _ in zip(make(), range(min(args.per_test, MOST)))]
             except RuntimeError as error:
                 print("   %s is left out: %s" % (name, error))
+                missing.append(name)
     if not items:
         sys.exit("no questions: is the internet reachable?")
     print("Results go to %s\nAsking for %g hours. Ctrl-C ends it early; --out %s goes on later." % (args.out, args.hours, args.out), flush=True)
@@ -550,10 +561,11 @@ def main():
                     continue
                 key = (args.thinking, args.loops, name, i)
                 row, new = results.get(*key), False
-                if row is None:
+                limit = qs[i]["max"] if args.thinking == "off" else max(qs[i]["max"], 8192)
+                if row is None or (row["cut"] and row.get("limit", 0) < limit):  # cut off by a tighter limit: once more
                     if time.monotonic() > end:
                         raise TimeoutError
-                    row = {**measure(server, qs[i], args.loops, args.thinking), "group": qs[i]["group"], "question": qs[i]["q"], "wanted": qs[i]["want"]}
+                    row = {**measure(server, qs[i], args.loops, args.thinking), "limit": limit, "group": qs[i]["group"], "question": qs[i]["q"], "wanted": qs[i]["want"]}
                     results.add(key, row)
                     asked, new = asked + 1, True
                 tally[name][0] += row["right"]
@@ -561,7 +573,7 @@ def main():
                 if new:
                     print("\r%4d min left, round %d: %-17s %s " % (max(0, (end - time.monotonic()) / 60), i + 1, name, "right" if row["right"] else "wrong"), end="", flush=True)
             if new and i % 5 == 4:
-                report(results.rows, args.loops, args.thinking, about, args.out)
+                report(results.rows, args.loops, args.thinking, about, args.out, missing)
                 print("\r" + ", ".join("%s %d/%d" % (n, *t) for n, t in tally.items()), flush=True)
     except TimeoutError:
         print("\ntime is up")
@@ -569,7 +581,7 @@ def main():
         print("\nstopped")
     except (RuntimeError, OSError) as error:
         print("\n%s\nWhat is there so far is kept; --out %s goes on." % (error, args.out))
-    text = report(results.rows, args.loops, args.thinking, about, args.out)
+    text = report(results.rows, args.loops, args.thinking, about, args.out, missing)
     print("\n%s\nSaved in %s; every question with its answer is in results.jsonl there." % (text, args.out))
     return 0
 
