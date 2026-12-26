@@ -53,7 +53,7 @@ _spec.loader.exec_module(bench)
 
 SEED = 2026
 MOST = 200  # questions of one test
-ROOM = {"off": 1, "medium": 4, "full": 16}  # times a question's "max": tokens for the thinking and the answer together
+ROOM = {"off": 2500, "medium": 15000, "full": 30000}  # tokens of one answer, the thinking included
 STOPPED = "I have thought enough; time to answer."  # what the server writes when it ends the thinking (--thinking-end-str)
 CACHE = os.path.expanduser("~/.cache/dory-eval")
 SANDBOX = "docker.io/library/python:3.13-slim"
@@ -278,11 +278,11 @@ def code_in(text):
 
 
 # ---- the tests ------------------------------------------------------------------------------------------------------
-# A question: {"q": the prompt, "check": f(answer) -> bool, "max": tokens, "group": a part of the test, "want": for reading}
+# A question: {"q": the prompt, "check": f(answer) -> bool, "group": a part of the test, "want": for reading}
 
-def choices(question, options, want, note, group="", most=200):
+def choices(question, options, want, note, group=""):
     text = question.strip() + "\n\n" + "\n".join("%s) %s" % (l, str(o).strip()) for l, o in zip(LETTERS, options)) + "\n\n" + note
-    return {"q": text, "check": lambda a, w=LETTERS[want]: letter_in(a) == w, "max": most, "group": group, "want": LETTERS[want]}
+    return {"q": text, "check": lambda a, w=LETTERS[want]: letter_in(a) == w, "group": group, "want": LETTERS[want]}
 
 
 ONLY, NUR = "Reply with the letter of the right answer only.", "Antworte nur mit dem Buchstaben der richtigen Antwort."
@@ -292,8 +292,7 @@ def maths():
     for r in rows("HuggingFaceH4/MATH-500", "default", "test", 500):
         want = r["answer"].replace("\\!", "").replace(",", "")
         if re.fullmatch(r"-?\d+(\.\d+)?", want):
-            yield {"q": r["problem"] + STEPS % "the number", "check": lambda a, w=want: same_number(a, w), "max": 2500,
-                   "group": "level %s" % r["level"], "want": want}
+            yield {"q": r["problem"] + STEPS % "the number", "check": lambda a, w=want: same_number(a, w), "group": "level %s" % r["level"], "want": want}
 
 
 def logic():
@@ -304,16 +303,15 @@ def logic():
         for part, name in data:
             r = part[i]
             if r["target"].startswith("("):
-                yield {"q": r["input"] + STEPS % "the letter", "check": lambda a, w=r["target"][1]: letter_in(a) == w, "max": 2500,
-                       "group": name, "want": r["target"]}
+                yield {"q": r["input"] + STEPS % "the letter", "check": lambda a, w=r["target"][1]: letter_in(a) == w, "group": name, "want": r["target"]}
             else:
                 yield {"q": r["input"] + STEPS % "Yes or No", "check": lambda a, w=r["target"]: bool(re.match(r"\W*%s\b" % w, (
-                    re.findall(r"answer\W*:\s*(.+)", a, re.I) or [""])[-1], re.I)), "max": 2500, "group": name, "want": r["target"]}
+                    re.findall(r"answer\W*:\s*(.+)", a, re.I) or [""])[-1], re.I)), "group": name, "want": r["target"]}
 
 
 def expert_knowledge():
     for r in rows("TIGER-Lab/MMLU-Pro", "default", "test", MOST):
-        yield choices(r["question"], r["options"], r["answer_index"], (STEPS % "the letter").strip(), r["category"], 2500)
+        yield choices(r["question"], r["options"], r["answer_index"], (STEPS % "the letter").strip(), r["category"])
 
 
 def school_science():
@@ -339,7 +337,7 @@ def instructions():
         ids, args = r["instruction_id_list"], [{a: b for a, b in (k or {}).items() if b is not None} for k in r["kwargs"]]
         if all(i in RULES for i in ids):
             yield {"q": r["prompt"], "check": lambda a, i=ids, k=args: bool(a.strip()) and all(RULES[x](a, y) for x, y in zip(i, k)),
-                   "max": 1500, "group": "%d rule%s" % (len(ids), "s" if len(ids) > 1 else ""), "want": ", ".join(ids)}
+                   "group": "%d rule%s" % (len(ids), "s" if len(ids) > 1 else ""), "want": ", ".join(ids)}
 
 
 def code():
@@ -350,7 +348,7 @@ def code():
             program = (r["prompt"] + "\n    pass\n\n" + mine if "def " + r["entry_point"] in mine else r["prompt"] + mine)
             return run_code("%s\n\n%s\n\ncheck(%s)\nprint(%r)\n" % (program, r["test"], r["entry_point"], mark), mark)
         yield {"q": "Complete this Python function. Reply with the whole function, imports included, in one code block and nothing "
-                    "else.\n\n```python\n" + r["prompt"].rstrip() + "\n```", "check": check, "max": 1200, "group": "", "want": r["canonical_solution"]}
+                    "else.\n\n```python\n" + r["prompt"].rstrip() + "\n```", "check": check, "group": "", "want": r["canonical_solution"]}
 
 
 def tools():
@@ -364,7 +362,7 @@ def tools():
             fns = [{"type": "function", "function": {"name": safe_name(f["name"]), "description": f.get("description", ""),
                                                      "parameters": schema(f["parameters"])}} for f in x["function"]]
             yield {"messages": x["question"][0], "tools": fns, "q": x["question"][0][-1]["content"],
-                   "check": lambda calls, t=truth.get(x["id"]): call_ok(calls, t), "max": 600, "group": name, "want": truth.get(x["id"])}
+                   "check": lambda calls, t=truth.get(x["id"]): call_ok(calls, t), "group": name, "want": truth.get(x["id"])}
 
 
 def german_knowledge():
@@ -380,7 +378,7 @@ def german_reading():
 def german_maths():
     for r in rows("juletxara/mgsm", "de", "test", 250):
         yield {"q": r["question"] + "\n\nDenke kurz Schritt für Schritt. Schliesse mit einer Zeile: Antwort: <die Zahl>",
-               "check": lambda a, w=r["answer_number"]: same_number(a, w, True), "max": 900, "group": "", "want": r["answer_number"]}
+               "check": lambda a, w=r["answer_number"]: same_number(a, w, True), "group": "", "want": r["answer_number"]}
 
 
 # name, questions, percent right by guessing, Llama 3.1 8B Instruct as published by Meta
@@ -393,14 +391,14 @@ TESTS = [("maths", maths, 0, "51.9 (all of MATH)"), ("logic", logic, 24, ""), ("
 
 # ---- running and reporting ------------------------------------------------------------------------------------------
 
-def room(item, thinking):
+def room(thinking):
     """Tokens in all, and how many of them for thinking: two thirds, so the answer always has at least a third."""
-    total = item["max"] * ROOM[thinking]
+    total = ROOM[thinking]
     return total, None if thinking == "off" else total * 2 // 3
 
 
 def ask_tools(server, item, loops, thinking):
-    total, think = room(item, thinking)
+    total, think = room(thinking)
     body = {"messages": item["messages"], "tools": item["tools"], "tool_choice": "auto", "temperature": 0, "dory_loops": loops,
             "max_tokens": total}
     if think is not None:
@@ -431,7 +429,7 @@ def measure(server, item, loops, thinking):
         row = ask_tools(server, item, loops, thinking)
         row["right"] = item["check"](row["calls"])
         return row
-    got = server.ask(item["q"], loops, room(item, thinking)[0], thinking, room(item, thinking)[1])
+    got = server.ask(item["q"], loops, room(thinking)[0], thinking, room(thinking)[1])
     return {"answer": got["answer"], "tokens": got["tokens"], "cut": got["cut"], "stopped": STOPPED in got["thought"], "seconds": round(got["wait_s"] + got["write_s"], 1),
             "right": bool(item["check"](got["answer"]))}
 
@@ -575,7 +573,7 @@ def main():
                     continue
                 key = (args.thinking, args.loops, name, i)
                 row, new = results.get(*key), False
-                limit = room(qs[i], args.thinking)[0]
+                limit = room(args.thinking)[0]
                 if row is None or (row["cut"] and row.get("limit", 0) < limit):  # cut off by a tighter limit: once more
                     if time.monotonic() > end:
                         raise TimeoutError
