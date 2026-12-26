@@ -82,17 +82,19 @@ class Server:
             self.process.wait(60)
         self.process = None
 
-    def ask(self, text, loops, max_tokens, thinking):
+    def ask(self, text, loops, max_tokens, thinking, think_tokens=None):
         body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "temperature": 0,
                 "dory_loops": loops, "stream": True, "stream_options": {"include_usage": True}}
         if thinking == "medium":
             body["reasoning_effort"] = "medium"
         else:
             body["chat_template_kwargs"] = {"enable_thinking": thinking == "full"}
+        if think_tokens is not None:
+            body["thinking_token_budget"] = think_tokens  # the server then ends the thinking itself
         request = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(body).encode(),
                                          {"Content-Type": "application/json"})
         start = time.monotonic()
-        first, answer, usage, finish = None, "", {}, ""
+        first, answer, thought, usage, finish = None, "", "", {}, ""
         try:
             with urllib.request.urlopen(request) as reply:
                 for line in reply:
@@ -108,13 +110,14 @@ class Server:
                         if delta.get("content") or delta.get("reasoning"):
                             first = first or time.monotonic()
                         answer += delta.get("content") or ""
+                        thought += delta.get("reasoning") or ""
                         finish = choice.get("finish_reason") or finish
         except urllib.error.HTTPError as error:
             raise RuntimeError("the server refused a request: " + error.read().decode(errors="replace")[:300]) from None
         end = time.monotonic()
         first = first or end
         prompt, written = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
-        return {"answer": answer.strip(), "prompt_tokens": prompt, "tokens": written, "cut": finish == "length",
+        return {"answer": answer.strip(), "prompt_tokens": prompt, "tokens": written, "cut": finish == "length", "thought": thought,
                 "wait_s": round(first - start, 2), "write_s": round(end - first, 2),
                 "read_tps": round(prompt / max(first - start, 1e-6), 1),
                 "write_tps": round((written - 1) / (end - first), 2) if written > 1 and end > first else None}

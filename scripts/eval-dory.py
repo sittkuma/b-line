@@ -53,7 +53,8 @@ _spec.loader.exec_module(bench)
 
 SEED = 2026
 MOST = 200  # questions of one test
-THINKING_ROOM = 16384  # tokens of one answer with thinking on, the thinking included
+ROOM = {"off": 1, "medium": 4, "full": 16}  # times a question's "max": tokens for the thinking and the answer together
+STOPPED = "I have thought enough; time to answer."  # what the server writes when it ends the thinking (--thinking-end-str)
 CACHE = os.path.expanduser("~/.cache/dory-eval")
 SANDBOX = "docker.io/library/python:3.13-slim"
 LETTERS = "ABCDEFGHIJ"
@@ -392,9 +393,18 @@ TESTS = [("maths", maths, 0, "51.9 (all of MATH)"), ("logic", logic, 24, ""), ("
 
 # ---- running and reporting ------------------------------------------------------------------------------------------
 
+def room(item, thinking):
+    """Tokens in all, and how many of them for thinking: two thirds, so the answer always has at least a third."""
+    total = item["max"] * ROOM[thinking]
+    return total, None if thinking == "off" else total * 2 // 3
+
+
 def ask_tools(server, item, loops, thinking):
+    total, think = room(item, thinking)
     body = {"messages": item["messages"], "tools": item["tools"], "tool_choice": "auto", "temperature": 0, "dory_loops": loops,
-            "max_tokens": item["max"] if thinking == "off" else THINKING_ROOM}
+            "max_tokens": total}
+    if think is not None:
+        body["thinking_token_budget"] = think
     if thinking == "medium":
         body["reasoning_effort"] = "medium"
     else:
@@ -413,7 +423,7 @@ def ask_tools(server, item, loops, thinking):
         except ValueError:
             calls.append([c["function"]["name"], None])
     return {"answer": choice["message"].get("content") or "", "calls": calls, "tokens": reply.get("usage", {}).get("completion_tokens", 0),
-            "cut": choice.get("finish_reason") == "length", "seconds": round(time.monotonic() - start, 1)}
+            "cut": choice.get("finish_reason") == "length", "stopped": STOPPED in (choice["message"].get("reasoning") or ""), "seconds": round(time.monotonic() - start, 1)}
 
 
 def measure(server, item, loops, thinking):
@@ -421,8 +431,8 @@ def measure(server, item, loops, thinking):
         row = ask_tools(server, item, loops, thinking)
         row["right"] = item["check"](row["calls"])
         return row
-    got = server.ask(item["q"], loops, item["max"] if thinking == "off" else max(item["max"], THINKING_ROOM), thinking)
-    return {"answer": got["answer"], "tokens": got["tokens"], "cut": got["cut"], "seconds": round(got["wait_s"] + got["write_s"], 1),
+    got = server.ask(item["q"], loops, room(item, thinking)[0], thinking, room(item, thinking)[1])
+    return {"answer": got["answer"], "tokens": got["tokens"], "cut": got["cut"], "stopped": STOPPED in got["thought"], "seconds": round(got["wait_s"] + got["write_s"], 1),
             "right": bool(item["check"](got["answer"]))}
 
 
@@ -450,6 +460,9 @@ def report(rows_, loops, thinking, about, out, missing=()):
     cut = sum(r["cut"] for r in mine)
     if cut:
         lines_ += ["", "%d answer%s hit the length limit, which nearly always counts as wrong." % (cut, "" if cut == 1 else "s")]
+    if thinking != "off":
+        stopped = [(t[1], sum(bool(r.get("stopped")) for r in t[9]), len(t[9])) for t in table]
+        lines_ += ["", "Thinking ended by its limit, not by Dory: " + (", ".join("%s %d/%d" % s for s in stopped if s[1]) or "never") + "."]
     asked = {t[1] for t in table}
     missing = [m for m in missing if m not in asked]
     if missing:
@@ -562,7 +575,7 @@ def main():
                     continue
                 key = (args.thinking, args.loops, name, i)
                 row, new = results.get(*key), False
-                limit = qs[i]["max"] if args.thinking == "off" else max(qs[i]["max"], THINKING_ROOM)
+                limit = room(qs[i], args.thinking)[0]
                 if row is None or (row["cut"] and row.get("limit", 0) < limit):  # cut off by a tighter limit: once more
                     if time.monotonic() > end:
                         raise TimeoutError

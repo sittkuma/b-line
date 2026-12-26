@@ -143,6 +143,8 @@ yours first. An interrupted run carries on with `--out DIR`; `--quick` is a shor
 **Evaluation:** `scripts/eval-dory.py` asks a running server questions from twelve public benchmarks (maths, logic, knowledge, code,
 function calls, following instructions, German) for as long as `--hours` says, and reports what the model is good at. The code
 it writes runs only in a Podman container without network. `--help` lists the tests and what the scores can and cannot say.
+With `--thinking medium` an answer gets 4 times the tokens it has without thinking, with `full` 16 times; the server ends the
+thinking after two thirds of them (`thinking_token_budget`), and the report counts how often it had to.
 
 **Loops and drafting** (`bench-dory.py`, Q8_0, int8 KV, low priority; 48 questions, asked with drafting on; one run):
 
