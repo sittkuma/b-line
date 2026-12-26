@@ -53,6 +53,7 @@ _spec.loader.exec_module(bench)
 
 SEED = 2026
 MOST = 200  # questions of one test
+THINKING_ROOM = 16384  # tokens of one answer with thinking on, the thinking included
 CACHE = os.path.expanduser("~/.cache/dory-eval")
 SANDBOX = "docker.io/library/python:3.13-slim"
 LETTERS = "ABCDEFGHIJ"
@@ -393,7 +394,7 @@ TESTS = [("maths", maths, 0, "51.9 (all of MATH)"), ("logic", logic, 24, ""), ("
 
 def ask_tools(server, item, loops, thinking):
     body = {"messages": item["messages"], "tools": item["tools"], "tool_choice": "auto", "temperature": 0, "dory_loops": loops,
-            "max_tokens": item["max"] if thinking == "off" else 8192}
+            "max_tokens": item["max"] if thinking == "off" else THINKING_ROOM}
     if thinking == "medium":
         body["reasoning_effort"] = "medium"
     else:
@@ -420,7 +421,7 @@ def measure(server, item, loops, thinking):
         row = ask_tools(server, item, loops, thinking)
         row["right"] = item["check"](row["calls"])
         return row
-    got = server.ask(item["q"], loops, item["max"] if thinking == "off" else max(item["max"], 8192), thinking)
+    got = server.ask(item["q"], loops, item["max"] if thinking == "off" else max(item["max"], THINKING_ROOM), thinking)
     return {"answer": got["answer"], "tokens": got["tokens"], "cut": got["cut"], "seconds": round(got["wait_s"] + got["write_s"], 1),
             "right": bool(item["check"](got["answer"]))}
 
@@ -561,7 +562,7 @@ def main():
                     continue
                 key = (args.thinking, args.loops, name, i)
                 row, new = results.get(*key), False
-                limit = qs[i]["max"] if args.thinking == "off" else max(qs[i]["max"], 8192)
+                limit = qs[i]["max"] if args.thinking == "off" else max(qs[i]["max"], THINKING_ROOM)
                 if row is None or (row["cut"] and row.get("limit", 0) < limit):  # cut off by a tighter limit: once more
                     if time.monotonic() > end:
                         raise TimeoutError
