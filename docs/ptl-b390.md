@@ -140,6 +140,10 @@ found in every run). "Split" = the split decode attention for Dory's three Q-hea
 and 4 loops with and without drafting, and 48 questions that the script checks itself. It starts and stops the server; stop
 yours first. An interrupted run carries on with `--out DIR`; `--quick` is a short version for a running server.
 
+**Evaluation:** `scripts/eval-dory.py` asks a running server questions from twelve public benchmarks (maths, logic, knowledge, code,
+function calls, following instructions, German) for as long as `--hours` says, and reports what the model is good at. The code
+it writes runs only in a Podman container without network. `--help` lists the tests and what the scores can and cannot say.
+
 **Loops and drafting** (`bench-dory.py`, Q8_0, int8 KV, low priority; 48 questions, asked with drafting on; one run):
 
 | loops | questions right | fact pairs, 16K / 32K | drafts | writing, short / 16K / 32K tok/s | reading, 16K / 32K tok/s |
