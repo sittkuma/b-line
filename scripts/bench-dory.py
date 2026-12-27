@@ -83,7 +83,7 @@ class Server:
         self.process = None
 
     def ask(self, text, loops, max_tokens, thinking, think_tokens=None):
-        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "temperature": 0,
+        body = {"messages": text if isinstance(text, list) else [{"role": "user", "content": text}], "max_tokens": max_tokens, "temperature": 0,
                 "dory_loops": loops, "stream": True, "stream_options": {"include_usage": True}}
         if thinking == "medium":
             body["reasoning_effort"] = "medium"
@@ -117,9 +117,10 @@ class Server:
         end = time.monotonic()
         first = first or end
         prompt, written = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
-        return {"answer": answer.strip(), "prompt_tokens": prompt, "tokens": written, "cut": finish == "length", "thought": thought,
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0  # kept from the last conversation, not read
+        return {"answer": answer.strip(), "prompt_tokens": prompt, "cached_tokens": cached, "tokens": written, "cut": finish == "length", "thought": thought,
                 "wait_s": round(first - start, 2), "write_s": round(end - first, 2),
-                "read_tps": round(prompt / max(first - start, 1e-6), 1),
+                "read_tps": round((prompt - cached) / max(first - start, 1e-6), 1),
                 "write_tps": round((written - 1) / (end - first), 2) if written > 1 and end > first else None}
 
 
@@ -392,6 +393,28 @@ def measure(server, results, args, contexts, loops, drafts, quality):
         report(results, args)
 
 
+def follow_up(server, tokens, k):
+    """A second question about a long text, continued from the server's memory and then read from the start."""
+    sample = server.ask(" ".join(filler(random.Random(SEED), 300)), k, 1, "off")
+    text, codes, _ = long_text(tokens, sample["prompt_tokens"] / 300)
+    show = lambda name, r: print("%-32s %6d tokens, %6d of them kept, first word after %6.1f s" % (name, r["prompt_tokens"], r["cached_tokens"], r["wait_s"]), flush=True)
+    print("%d loops, a text of about %d tokens ..." % (k, tokens), flush=True)
+    first = server.ask(text, k, 450, "off")
+    show("first question", first)
+    chat = [{"role": "user", "content": text}, {"role": "assistant", "content": first["answer"]},
+            {"role": "user", "content": "Which code opens the green vault? Reply with the code only."}]
+    kept = server.ask(chat, k, 30, "off")
+    show("second question", kept)
+    server.ask("Say hello.", k, 16, "off")  # another conversation takes the memory
+    cold = server.ask(chat, k, 30, "off")
+    show("the same, read from the start", cold)
+    print("answers: %r and %r; the text says %s" % (kept["answer"], cold["answer"], codes["green"]))
+    good = kept["cached_tokens"] > first["prompt_tokens"] * 0.9 and cold["cached_tokens"] < 1000 and kept["answer"] == cold["answer"]
+    print("the conversation is kept and answers the same" if good else
+          "NOT as expected: " + ("nothing was kept (an old build?)" if not kept["cached_tokens"] else "see the lines above"))
+    return 0 if good else 1
+
+
 def margin(right, n):
     """The 95 % interval (Wilson) of a share, in percent."""
     z, p = 1.96, right / n
@@ -487,6 +510,7 @@ def main():
     p.add_argument("--both-drafts", action="store_true", help="start the server here, with and then without drafting")
     p.add_argument("--no-questions", action="store_true", help="speed and long texts only")
     p.add_argument("--thinking", choices=["off", "medium", "full"], default="off", help="for the questions; medium and full take much longer")
+    p.add_argument("--follow-up", action="store_true", help="only check that a second question does not read the conversation again (first of --contexts and --loops; default 16000, 2)")
     p.add_argument("--quick", action="store_true", help="a 4,000-token text and loops 1 and 4 only")
     p.add_argument("--out", help="results folder (default ~/dory-bench/<date and time>)")
     p.add_argument("--url", default="http://127.0.0.1:8000")
@@ -500,6 +524,11 @@ def main():
         p.error("--loops takes numbers from 1 to 4")
     if any(c < 1000 for c in args.contexts):
         p.error("--contexts takes lengths from 1000")
+    if args.follow_up:
+        server = Server(args.url)
+        if not server.model():
+            sys.exit("No server at %s. Start one with scripts/b390-dory2.sh serve." % args.url)
+        return follow_up(server, args.contexts[0], args.loops[0] if args.loops != p.get_default("loops") else 2)
     args.out = os.path.expanduser(args.out or "~/dory-bench/" + time.strftime("%Y-%m-%d-%H%M"))
     os.makedirs(args.out, exist_ok=True)
 
