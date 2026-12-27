@@ -131,6 +131,7 @@ ModelOptions make_opts(const serve::Options &o) {
   mo.loop_draft = resolve_loop_draft(o);
   mo.draft_depth = o.drafter_depth > 0 ? o.drafter_depth : 4;
   mo.graphs = (o.graphs != 0);
+  mo.prefix_gib = o.prefix_cache != 0 ? o.prefix_cache_gib : 0;
   return mo;
 }
 

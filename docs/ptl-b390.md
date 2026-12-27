@@ -119,6 +119,12 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
 - Dory's template knows three thinking modes: off (`"chat_template_kwargs": {"enable_thinking": false}`), efficient
   (`"reasoning_effort": "medium"`) and full. Other efforts, `low` included, think in full. `serve` passes
   `--thinking-budget 32768`, so a request can set its own limit with `"thinking_token_budget": N`.
+- **The last conversation stays in memory** until another one replaces it: the next question of the same conversation reads
+  only what is new, with no time limit. This needs `--slots 1`, the same number of loops as the question before, and no
+  vision or Engram graft. It costs a few hundred MiB of RAM for snapshots of the recurrent states (at most 8 are kept);
+  the KV cache stays where it is. The reply is continued as it was written (`--prefix-live 1`), so later words can differ
+  slightly from a run that reads everything again; `serve --prefix-live 0` reads each reply again, `serve --prefix-cache 0`
+  everything. On the laptop below, the second question about a 16K text started after 0.3 s instead of 42 s.
 - `JOBS=N` before `build` sets the parallel jobs (default 4, for 32 GB of memory).
 - On an integrated GPU the engine reads trunk matrices over 4 MiB through L2, as for the models above;
   `XEN_DORY2_DENSE_STREAM=1` restores the discrete card's reads for a comparison.

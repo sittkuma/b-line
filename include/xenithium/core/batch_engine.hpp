@@ -83,8 +83,8 @@ class StepModel {
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
   // Looped models: max_loops() > 0 = a request may choose 1..max_loops() passes over the recurrent core. set_loops comes right
-  // after the slot is placed, before its first prefill (0 = the model's own setting), and holds for the whole sequence. The
-  // cached states depend on the loops, so a model with a prefix cache must return 0 (nothing here keys the cache by them).
+  // after begin() (loops 0 = the model's setting), or after resume / snap_restore with the loops that state was made with:
+  // cached states depend on the loops, so the prefix cache continues a sequence only with its own (SlotCache::loops).
   virtual int max_loops() const { return 0; }
   virtual void set_loops(int slot, int loops) { (void)slot, (void)loops; }
   // Optional model metadata; does not influence admission, matching or batching.
@@ -858,7 +858,7 @@ class BatchEngine final : public Engine {
   // cached prefix when use_cache: returns the slot and sets start (prompt tokens already on it), or -1 (the pages are not
   // free even after evicting parked sequences: nothing changed).
   int place(const std::vector<int32_t> &prompt, const std::vector<MediaSpan> &media_spans,
-            int64_t need, bool use_cache, int64_t &start, int tier);
+            int64_t need, bool use_cache, int64_t &start, int tier, int loops);
   // the smallest YaRN tier holding n tokens plus room to grow: the rest of max_tokens up to a quarter of the
   // tier, and at least a page and the step's writes ahead (rem: the tokens it may still generate)
   int tier_for(int64_t n, int64_t rem) const;
@@ -876,6 +876,7 @@ class BatchEngine final : public Engine {
     std::chrono::steady_clock::time_point parked{};  // when it was parked (lend_park_s / lend_grace_s)
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
+    int loops = 0;  // looped models: the passes its state was made with (pc_loops; a prefix is reused with the same only)
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
   bool is_free(int slot) const;
@@ -895,8 +896,9 @@ class BatchEngine final : public Engine {
     int rank = -1;  // 2 a parked slot's live state, 1 its snapshot, 0 a running slot's snapshot
     uint64_t rec = 0;  // src -2: the Tier-2 record's id (KvSpillIndex::Entry::id), what pc_tier2_in reloads by
   };
-  PcCand pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier) const;
-  Req *pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
+  PcCand pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier, int loops) const;
+  int pc_loops(int loops) const { return loops > 0 ? loops : m_.max_loops(); }  // a request's loops, 0 = the model's setting
+  Req *pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier, int loops, int64_t &cut) const;  // the running request T waits for (null: none)
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
   size_t pc_victim(const SlotCache &c) const;
   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none

@@ -310,6 +310,48 @@ struct Model::Impl {
   bool pf_sc_ready = false;
 
   std::vector<int> slot_pos;
+
+  // The prefix cache's snapshots, in host memory: every recurrent state the sequence's loops use, conv then SSM, and the
+  // draft pass's own when it runs. KV rows below pos are not copied: nothing writes them until the sequence is dropped.
+  struct Snapshot {
+    int pos = 0;  // 0 = free
+    int draft_pos = 0;
+    int loops = 0;
+    uint8_t *data = nullptr;
+    size_t bytes = 0;
+  };
+  std::vector<Snapshot> snaps;
+
+  size_t conv_elems() const { return static_cast<size_t>(cfg.gdp_conv_dim()) * (cfg.linear_conv_kernel_dim - 1); }
+  size_t ssm_elems() const {
+    return static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim;
+  }
+
+  // The device states behind one sequence run with `loops` passes: f(pointer, bytes) for each, always in the same order.
+  template <typename Fn>
+  void each_state(int slot, int loops, Fn &&f) {
+    const size_t ce = conv_elems(), se = ssm_elems(), s = static_cast<size_t>(slot);
+    for (int li = 0; li < cfg.layers; ++li) {
+      if (cfg.layer_kinds[li] != LayerKind::linear_attention) continue;
+      for (int lp = 0; lp < (cfg.is_recurrent_layer(li) ? loops : 1); ++lp) {
+        const int gi = gdp_slot_map[li][lp];
+        f(gdp_conv_states[gi] + s * ce, ce * sizeof(bf16));
+        f(gdp_ssm_states[gi] + s * se, se * sizeof(float));
+      }
+    }
+    if (draft_enabled && loops > 1) {
+      for (size_t i = 0; i < draft_conv_states.size(); ++i) {
+        f(draft_conv_states[i] + s * ce, ce * sizeof(bf16));
+        f(draft_ssm_states[i] + s * se, se * sizeof(float));
+      }
+    }
+  }
+  size_t snapshot_bytes(int loops) {
+    size_t n = 0;
+    each_state(0, loops, [&](void *, size_t b) { n += b; });
+    return n;
+  }
+
   TpGpuSampler sampler;
   engram_graft::GraftLayer *graft = nullptr;
   int graft_layer_idx = 1;
@@ -786,6 +828,11 @@ struct Model::Impl {
     attn_sc.part_l = alloc_dev<float>(static_cast<size_t>(attn_sc.max_rows) * cfg.num_attention_heads * attn_sc.max_splits);
 
     slot_pos.assign(opt.slots, 0);
+    if (opt.slots == 1 && opt.prefix_gib > 0) {
+      const double one = static_cast<double>(snapshot_bytes(opt.num_loops));
+      snaps.resize(static_cast<size_t>(std::min(12.0, opt.prefix_gib * 1073741824.0 / one)));  // the engine keeps at most 8
+      std::fprintf(stderr, "dory2: the last conversation stays cached (%zu snapshots of %.0f MiB at most)\n", snaps.size(), one / 1048576.0);
+    }
     std::vector<sycl::queue *> qs = {q};
     sampler.init(qs, std::max(opt.slots, kMaxSpecDepth + 1));
 
@@ -806,6 +853,8 @@ struct Model::Impl {
     if (stage_host && q) sycl::free(stage_host, *q);
     for (void *p : dev_mem) sycl::free(p, *q);
     for (void *p : host_mem) sycl::free(p, *q);
+    for (auto &s : snaps)
+      if (s.data) sycl::free(s.data, *q);
   }
 
   void flush_dirty_draft(int slot) {
@@ -1329,6 +1378,71 @@ void Model::begin(int slot) {
   }
   if (m_->graft) m_->graft->reset_slot(slot);
   if (m_->post_vision) m_->post_vision->on_slot_reset(slot);
+}
+
+// Image and Engram state is not in a snapshot: a server with either reads every prompt from the start.
+int Model::snap_capacity() const {
+  return m_->graft || m_->post_vision ? 0 : static_cast<int>(m_->snaps.size());
+}
+
+int Model::snap_save(int slot) {
+  if (slot != 0 || snap_capacity() == 0) throw std::runtime_error("dory2: no prefix cache on this slot");
+  if (m_->draft_on()) m_->flush_dirty_draft(slot);
+  for (size_t id = 0; id < m_->snaps.size(); ++id) {
+    auto &s = m_->snaps[id];
+    if (s.pos != 0) continue;
+    const size_t need = m_->snapshot_bytes(m_->loops_now);
+    if (s.bytes < need) {
+      if (s.data) {
+        m_->q->wait();
+        sycl::free(s.data, *m_->q);
+      }
+      s.bytes = 0;
+      s.data = sycl::malloc_host<uint8_t>(need, *m_->q);
+      if (!s.data) return -1;
+      s.bytes = need;
+    }
+    uint8_t *at = s.data;
+    m_->each_state(slot, m_->loops_now, [&](void *p, size_t b) {
+      m_->q->memcpy(at, p, b);
+      at += b;
+    });
+    s.pos = m_->slot_pos[slot];
+    s.draft_pos = m_->draft_on() ? m_->draft_slot_pos[slot] : 0;
+    s.loops = m_->loops_now;
+    return static_cast<int>(id);
+  }
+  return -1;
+}
+
+void Model::snap_restore(int slot, int id) {
+  if (slot != 0 || id < 0 || id >= static_cast<int>(m_->snaps.size())) throw std::runtime_error("dory2: no such snapshot");
+  const auto &s = m_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.pos > m_->slot_pos[slot]) throw std::runtime_error("dory2: the snapshot is not of this sequence");
+  m_->loops_now = s.loops;
+  const uint8_t *at = s.data;
+  m_->each_state(slot, s.loops, [&](void *p, size_t b) {
+    m_->q->memcpy(p, at, b);
+    at += b;
+  });
+  m_->slot_pos[slot] = s.pos;
+  if (m_->draft_on()) {
+    m_->draft_slot_pos[slot] = s.draft_pos;
+    m_->draft_dirty[slot] = false;
+    m_->draft_last_tokens[slot].clear();
+    m_->draft_noise[slot] = {};
+  }
+}
+
+void Model::snap_free(int id) {
+  if (id >= 0 && id < static_cast<int>(m_->snaps.size())) m_->snaps[static_cast<size_t>(id)].pos = 0;
+}
+
+// With drafts the last step may stand past the reply's end, so such a reply is read again from its prompt's snapshot.
+bool Model::snap_live(int slot) const { return slot == 0 && snap_capacity() > 0 && m_->slot_pos[slot] > 0 && !m_->draft_on(); }
+
+void Model::resume(int slot) {
+  if (!snap_live(slot)) throw std::runtime_error("dory2: no live sequence to continue");
 }
 
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
