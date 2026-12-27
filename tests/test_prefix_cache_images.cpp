@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
@@ -87,6 +88,14 @@ class ScriptedVisionModel final : public core::StepModel {
     for (int i = 0; i < count; ++i) {
       virt_canon_[base + i] = static_cast<uint64_t>(content_tag * 1315423911ull + static_cast<uint64_t>(i) + 1ull);
     }
+  }
+
+  // A looped model: every token leaves another state for another number of loops
+  int loops_max = 0;
+  int max_loops() const override { return loops_max; }
+  void set_loops(int, int l) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    loops_ = l > 0 ? l : loops_max;
   }
 
   int64_t vocab() const override { return kVocab; }
@@ -222,8 +231,9 @@ class ScriptedVisionModel final : public core::StepModel {
     return disk_snap_.count(key) > 0;
   }
 
-  std::vector<int32_t> reference_greedy(const std::vector<int32_t> &prompt, int max_tokens) const {
+  std::vector<int32_t> reference_greedy(const std::vector<int32_t> &prompt, int max_tokens, int loops = 0) {
     std::lock_guard<std::mutex> lk(mu_);
+    const int was = std::exchange(loops_, loops);
     std::vector<uint64_t> h;
     h.reserve(prompt.size() + static_cast<size_t>(max_tokens));
     for (int32_t t : prompt) h.push_back(canon_of_locked(t));
@@ -234,6 +244,7 @@ class ScriptedVisionModel final : public core::StepModel {
       if (t == kEos) break;
       h.push_back(canon_of_locked(t));
     }
+    loops_ = was;
     return out;
   }
 
@@ -269,7 +280,7 @@ class ScriptedVisionModel final : public core::StepModel {
 
  private:
   uint64_t canon_of_locked(int32_t t) const {
-    if (t < kVocab) return static_cast<uint64_t>(static_cast<uint32_t>(t)) + 1ull;
+    if (t < kVocab) return static_cast<uint64_t>(static_cast<uint32_t>(t)) + 1ull + static_cast<uint64_t>(loops_) * 100003ull;
     auto it = virt_canon_.find(t);
     if (it != virt_canon_.end()) return it->second;
     return 0xdeadbeef00000000ull ^ static_cast<uint64_t>(static_cast<uint32_t>(t));
@@ -290,6 +301,7 @@ class ScriptedVisionModel final : public core::StepModel {
     std::vector<uint64_t> hist;
   };
   mutable std::mutex mu_;
+  int loops_ = 0;
   int slots_ = 2, snap_cap_ = 16, align_ = 16, chunk_ = 256;
   bool spill_ = false;
   int pf_slot_ = 0;
@@ -820,6 +832,56 @@ void test_media_emb_lru_cache() {
 
 }  // namespace
 
+// A looped model on its one slot (dory2): the next turn continues the conversation, from its live state or (the reply came
+// back changed) from the prompt's snapshot; with other loops it starts over, for those states are another computation's.
+void test_looped_conversation() {
+  ScriptedVisionModel m(1, 10, 64, 512);
+  m.loops_max = 4;
+  core::BatchConfig cfg;
+  cfg.prefix_cache = true;
+  cfg.prefix_mark_min = 256;
+  cfg.prefix_mark_last = cfg.prefix_slot_reserve = true;
+  cfg.prefix_live = true;
+  cfg.eos_ids = {kEos};
+  core::BatchEngine eng(m, cfg);
+  Collector col;
+  eng.start(&col);
+  uint64_t id = 0;
+  auto ask = [&](const std::vector<int32_t> &p, int loops) {
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 6;
+    sp.loops = loops;
+    sp.prefix_mark = static_cast<int32_t>(p.size()) - 4;
+    eng.submit(++id, p, sp);
+    auto r = col.wait(id);
+    expect(r.finish == core::Finish::length && r.tokens == m.reference_greedy(p, 6, loops > 0 ? loops : 4),
+           "looped: request " + std::to_string(id) + " (" + std::to_string(loops) + " loops) answers as without a cache");
+    return r;
+  };
+  auto grow = [](std::vector<int32_t> p, const std::vector<int32_t> &reply, int32_t base) {
+    p.insert(p.end(), reply.begin(), reply.end());
+    const auto q = make_text(30, base);
+    p.insert(p.end(), q.begin(), q.end());
+    return p;
+  };
+  const auto p1 = make_text(1500);
+  const auto r1 = ask(p1, 2);
+  const auto p2 = grow(p1, r1.tokens, 200);
+  const auto r2 = ask(p2, 2);
+  expect(r1.cached == 0 && r2.cached == 1505, "looped: the next turn continues after the reply (" + std::to_string(r2.cached) + ")");
+  auto edited = r2.tokens;
+  edited[0] = edited[0] == 11 ? 12 : 11;
+  const auto r3 = ask(grow(p2, edited, 300), 2);
+  expect(r3.cached > 1505 && r3.cached <= static_cast<int32_t>(p2.size()), "looped: a changed reply continues from the prompt's snapshot (" + std::to_string(r3.cached) + ")");
+  const auto r4 = ask(p2, 4);
+  expect(r4.cached == 0, "looped: other loops start over");
+  const auto p5 = grow(p2, r4.tokens, 100);
+  expect(ask(p5, 0).cached == static_cast<int32_t>(p2.size()) + 5, "looped: no loops given is the model's own number: the same sequence");
+  expect(ask(p5, 1).cached == 0, "looped: one loop starts over");
+  eng.stop();
+}
+
 int main() {
   try {
     test_sha256_and_media_hashes();
@@ -828,6 +890,7 @@ int main() {
     test_batch_engine_two_images_and_mid_image_clamp();
     test_kv_spill_index_and_engine_reload();
     test_media_emb_lru_cache();
+    test_looped_conversation();
   } catch (const std::exception &ex) {
     std::printf("[FAIL] uncaught exception: %s\n", ex.what());
     ++g_failures;

@@ -2372,7 +2372,7 @@ int BatchEngine::tier_for(int64_t n, int64_t rem) const {
 }
 
 // The longest usable cached prefix of T: a parked slot's live state or any slot's snapshot (src -1: none).
-BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier) const {
+BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier, int loops) const {
   PcCand best;
   const bool strict = m_.prefix_strict();
   const int64_t TN = static_cast<int64_t>(T.size());
@@ -2381,6 +2381,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, const st
     const SlotCache &c = pc_[static_cast<size_t>(s)];
     const Req *b = busy(s);
     if (tiers_ > 1 && c.tier != tier) continue;  // another YaRN tier's rows
+    if (c.loops != pc_loops(loops)) continue;    // a looped model's state from another number of passes
     if (b ? c.snaps.empty() : (c.hist.empty() || (c.live < 0 && c.snaps.empty()))) continue;
     const std::vector<MediaSpan> &b_spans = b ? b->params.media_spans : c.media_spans;
     const int64_t L = b ? lcp2(T, T_spans, b->prompt.data(), b->prompt_len, b->out, b_spans, m_.vocab())
@@ -2430,7 +2431,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, const st
 // further than the leader is now (prefill calls run one at a time, so the wait is the time of rows it would have
 // prefilled itself). Null: place it now.
 BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
-                                         int tier, int64_t &cut) const {
+                                         int tier, int loops, int64_t &cut) const {
   cut = -1;
   if (!pc_on_ || !cfg_.prefix_share) return nullptr;
   const int64_t TN = static_cast<int64_t>(T.size()), al = std::max(1, m_.snap_align());
@@ -2439,7 +2440,7 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, const st
   for (const auto &up : active_) {
     Req &b = *up;
     const int64_t TB = static_cast<int64_t>(b.prompt.size()), pb = static_cast<int64_t>(b.prefilled);
-    if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
+    if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier) || pc_loops(b.params.loops) != pc_loops(loops)) continue;
     if (m_.snap_min_len() && TN < TB) continue;  // c829: the leader's snapshot of cut only continues a prompt at least as long as the leader's
     if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
     const int64_t L = lcp2(T, T_spans, b.prompt.data(), b.prompt_len, b.out, b.params.media_spans, m_.vocab());
@@ -2448,13 +2449,13 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, const st
     if (c < cfg_.prefix_min_tokens || c - pb < gain) continue;
     if (c > cut) lead = &b, cut = c;
   }
-  if (lead && pc_find(T, T_spans, tier).R > static_cast<int64_t>(lead->prefilled)) lead = nullptr;
+  if (lead && pc_find(T, T_spans, tier, loops).R > static_cast<int64_t>(lead->prefilled)) lead = nullptr;
   if (!lead) cut = -1;
   return lead;
 }
 
 int BatchEngine::place(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
-                       int64_t need, bool use_cache, int64_t &start, int tier) {
+                       int64_t need, bool use_cache, int64_t &start, int tier, int loops) {
   start = 0;
   if (free_slots_.empty()) return -1;
   if (!pc_on_) {  // the last free slot, a fresh sequence
@@ -2468,7 +2469,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, const std::vector<MediaSpa
     return slot;
   }
   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
-  PcCand best = use_cache ? pc_find(T, T_spans, tier) : PcCand{};
+  PcCand best = use_cache ? pc_find(T, T_spans, tier, loops) : PcCand{};
   const int64_t TN = static_cast<int64_t>(T.size());
   // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots
   // (position, m = a mark), so a re-prefill can be told apart: the snapshot gone (evicted) or the prompt differing earlier
@@ -2578,6 +2579,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, const std::vector<MediaSpa
     if (tiers_ > 1) m_.set_rope_tier(dst, tier);  // a fork's snapshot brings the same tier
   }
   dc.tier = tier;
+  dc.loops = pc_loops(loops);
   dc.hist.clear();
   dc.hist.shrink_to_fit();
   dc.media_spans.clear();
@@ -2753,11 +2755,12 @@ void BatchEngine::loop() {
       int64_t start = 0;
       const bool lps = !r.resumed && r.params.prompt_logprobs >= 0;  // preempted inside its prompt: every row's logprobs again
       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
-      const int slot = place(r.prompt, r.params.media_spans, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
+      const int slot = place(r.prompt, r.params.media_spans, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier, r.params.loops);
       if (slot < 0) {
         kv_blocked = true;
         break;
       }
+      if (m_.max_loops() > 0) m_.set_loops(slot, r.params.loops);
       r.slot = slot;
       r.tier = tier;
       r.prefilled = static_cast<size_t>(start);
@@ -2810,7 +2813,7 @@ void BatchEngine::loop() {
           // prompt logprobs need every prompt row's logits: no cached prefix
           tier = tier_for(static_cast<int64_t>(w.prompt.size()), w.params.max_tokens);
           int64_t cut = -1;
-          if (Req *b = w.params.prompt_logprobs < 0 ? pc_leader(w.prompt, w.params.media_spans, tier, cut) : nullptr) {
+          if (Req *b = w.params.prompt_logprobs < 0 ? pc_leader(w.prompt, w.params.media_spans, tier, w.params.loops, cut) : nullptr) {
             w.held = true;  // it waits for b's prefill to pass `cut`; the requests behind it go on
             w.hold_id = b->id;
             w.hold_len = cut;
@@ -2825,7 +2828,7 @@ void BatchEngine::loop() {
             stats_.prefix_holds++;
             continue;
           }
-          slot = place(w.prompt, w.params.media_spans, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
+          slot = place(w.prompt, w.params.media_spans, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier, w.params.loops);
           if (slot < 0) break;  // waits for pages (the pick stays first)
         }
       }
@@ -2884,6 +2887,7 @@ void BatchEngine::loop() {
         r->prompt_lps.resize(r->prompt.size());
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
       }
+      if (m_.max_loops() > 0) m_.set_loops(slot, r->params.loops);
       r->slot = slot;
       r->tier = tier;
       r->prefilled = static_cast<size_t>(start);

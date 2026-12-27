@@ -2406,6 +2406,12 @@ sycl::event k_dory2_nope_gqa_prefill(sycl::queue &q, const bf16 *qkv_in, int qkv
                                        nullptr, nullptr, rows, max_ctx, q_heads, kv_heads, kv_bytes);
 }
 
+bool fast_dec_attn_ok(const GpuAttnScratch &sc, int rows, int q_heads, int kv_heads);
+sycl::event launch_fast_dec_attn(sycl::queue &q, const bf16 *qkv_in, int qkv_stride,
+                                 const GpuKvLayer &kv, const GpuAttnScratch &sc, bf16 *out_bf16,
+                                 const int32_t *slot_ids, const int32_t *slot_pos, bool one_seq,
+                                 int n_slots, int max_seq_hint, int max_ctx, int q_heads, int kv_heads, int kv_bytes);
+
 sycl::event k_dory2_nope_gqa_single_dev(sycl::queue &q, const bf16 *qkv_in, int qkv_stride,
                                         const GpuKvLayer &kv, const GpuAttnScratch &sc, bf16 *out_bf16,
                                         const int32_t *d_slot, const int32_t *d_pos0, int rows,
@@ -2416,6 +2422,12 @@ sycl::event k_dory2_nope_gqa_single_dev(sycl::queue &q, const bf16 *qkv_in, int 
     return k_dory2_nope_gqa_batch(q, qkv_in, qkv_stride, kv, sc, out_bf16, d_slot, d_pos0,
                                   1, max_seq_hint, max_ctx, q_heads, kv_heads, head_dim, kv_bytes);
   }
+  // A long context: the Split-K kernel puts 64 threads on every row and KV head, where the FA2 kernel below walks the whole
+  // context in one thread pair per Q-head (48 threads in all for a verify's 8 rows). XEN_DORY2_VERIFY_SPLIT: 0 = FA2 always.
+  static const bool verify_split = env_enabled("XEN_DORY2_VERIFY_SPLIT", true);
+  if (verify_split && max_seq_hint >= 1024 && fast_dec_attn_ok(sc, rows, q_heads, kv_heads))
+    return launch_fast_dec_attn(q, qkv_in, qkv_stride, kv, sc, out_bf16, d_slot, d_pos0, /*one_seq=*/true,
+                                rows, max_seq_hint, max_ctx, q_heads, kv_heads, kv_bytes);
   static const bool fast_fa = env_enabled("XEN_DORY2_FAST_FA", true);
   if (fast_fa && rows >= 4 && max_seq_hint >= 64) {
     DoryFaArgs a{};
@@ -2442,7 +2454,7 @@ sycl::event k_dory2_nope_gqa_single_dev(sycl::queue &q, const bf16 *qkv_in, int 
                                       d_slot, d_pos0, rows, max_ctx, q_heads, kv_heads, kv_bytes);
 }
 
-// ---- GQA-4x-Reuse ESIMD Split-K Decode Attention (D=128, rep=4, 0 spills, 4x less KV traffic!) ----
+// ---- GQA-Reuse ESIMD Split-K Decode Attention (D=128, rep=3 or 4: one KV read serves all Q-heads of the group) ----
 
 template <int KV_BYTES>
 SYCL_ESIMD_FUNCTION inline esimd::simd<float, 64> load_kv_64_f32(const uint8_t *codes, const sycl::half *scales,
@@ -2488,18 +2500,21 @@ struct DoryDecAttnArgs {
   int n_splits;
   int max_splits;
   float scale;
+  bool one_seq;  // the n_slots rows are consecutive positions of ONE sequence: slot_ids[0], slot_pos[0] + row (verify)
 };
 
-template <int KV_BYTES, bool SPLIT>
+template <int KV_BYTES, bool SPLIT, int REP>
 class DoryNopeGqaDecEsimdK;
 
-template <int KV_BYTES, bool SPLIT>
+// REP = the Q-heads that share one KV head, computed by one thread: 3 (Dory 2.0's 24Q/8KV) or 4.
+template <int KV_BYTES, bool SPLIT, int REP>
 sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) {
+  static_assert(REP == 3 || REP == 4);
   const size_t total_tasks = static_cast<size_t>(a.n_slots) * static_cast<size_t>(a.kv_heads) * static_cast<size_t>(a.n_splits);
   constexpr size_t kWg = 8;
   const size_t gsz = ((total_tasks + kWg - 1) / kWg) * kWg;
   return q.submit([&](sycl::handler &h) {
-    h.parallel_for<DoryNopeGqaDecEsimdK<KV_BYTES, SPLIT>>(
+    h.parallel_for<DoryNopeGqaDecEsimdK<KV_BYTES, SPLIT, REP>>(
         sycl::nd_range<1>(gsz, kWg),
         [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
           const size_t task = it.get_global_linear_id();
@@ -2508,9 +2523,10 @@ sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) 
           const size_t hkv = SPLIT ? (task / a.n_splits) : task;
           const int bi = static_cast<int>(hkv / a.kv_heads);
           const int kh = static_cast<int>(hkv % a.kv_heads);
-          const int qh0 = kh * 4;
-          const int slot = a.slot_ids[bi];
-          const int seq_len = ((a.slot_pos[bi] + 1) < a.max_ctx) ? (a.slot_pos[bi] + 1) : a.max_ctx;
+          const int qh0 = kh * REP;
+          const int slot = a.slot_ids[a.one_seq ? 0 : bi];
+          const int pos = a.one_seq ? (a.slot_pos[0] + bi) : a.slot_pos[bi];
+          const int seq_len = ((pos + 1) < a.max_ctx) ? (pos + 1) : a.max_ctx;
 
           int t0 = 0, t1 = seq_len;
           if constexpr (SPLIT) {
@@ -2519,7 +2535,7 @@ sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) 
             t1 = (t0 + chunk < seq_len) ? (t0 + chunk) : seq_len;
           }
 
-          // Load all 4 Q-heads sharing KV head kh ONCE (32 GRFs)!
+          // Load all REP Q-heads sharing KV head kh ONCE (8 GRFs each)! With REP == 3 a 4th would read past the Q part of the row.
           const bf16 *qb = a.qkv_in + static_cast<size_t>(bi) * a.qkv_stride + static_cast<size_t>(qh0) * 128;
           const esimd::simd<float, 64> q0_0 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 0 * 128 + 0)) * a.scale;
           const esimd::simd<float, 64> q0_1 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 0 * 128 + 64)) * a.scale;
@@ -2527,8 +2543,11 @@ sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) 
           const esimd::simd<float, 64> q1_1 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 1 * 128 + 64)) * a.scale;
           const esimd::simd<float, 64> q2_0 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 2 * 128 + 0)) * a.scale;
           const esimd::simd<float, 64> q2_1 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 2 * 128 + 64)) * a.scale;
-          const esimd::simd<float, 64> q3_0 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 3 * 128 + 0)) * a.scale;
-          const esimd::simd<float, 64> q3_1 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 3 * 128 + 64)) * a.scale;
+          esimd::simd<float, 64> q3_0(0.0f), q3_1(0.0f);
+          if constexpr (REP == 4) {
+            q3_0 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 3 * 128 + 0)) * a.scale;
+            q3_1 = esimd::simd<float, 64>(esimd::block_load<bf16, 64>(qb + 3 * 128 + 64)) * a.scale;
+          }
 
           esimd::simd<float, 64> o0_0(0.0f), o0_1(0.0f), o1_0(0.0f), o1_1(0.0f);
           esimd::simd<float, 64> o2_0(0.0f), o2_1(0.0f), o3_0(0.0f), o3_1(0.0f);
@@ -2544,7 +2563,6 @@ sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) 
             const float s0 = esimd::reduce<float>(q0_0 * k0 + q0_1 * k1, std::plus<>());
             const float s1 = esimd::reduce<float>(q1_0 * k0 + q1_1 * k1, std::plus<>());
             const float s2 = esimd::reduce<float>(q2_0 * k0 + q2_1 * k1, std::plus<>());
-            const float s3 = esimd::reduce<float>(q3_0 * k0 + q3_1 * k1, std::plus<>());
 
             const esimd::simd<float, 64> v0 = load_kv_64_f32<KV_BYTES>(a.v_codes, a.v_scales, kv_idx, 0);
             const esimd::simd<float, 64> v1 = load_kv_64_f32<KV_BYTES>(a.v_codes, a.v_scales, kv_idx, 1);
@@ -2561,7 +2579,7 @@ sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) 
             upd(s0, m0, l0, o0_0, o0_1);
             upd(s1, m1, l1, o1_0, o1_1);
             upd(s2, m2, l2, o2_0, o2_1);
-            upd(s3, m3, l3, o3_0, o3_1);
+            if constexpr (REP == 4) upd(esimd::reduce<float>(q3_0 * k0 + q3_1 * k1, std::plus<>()), m3, l3, o3_0, o3_1);
           }
 
           if constexpr (!SPLIT) {
@@ -2575,7 +2593,7 @@ sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) 
             store_h(0, l0, o0_0, o0_1);
             store_h(1, l1, o1_0, o1_1);
             store_h(2, l2, o2_0, o2_1);
-            store_h(3, l3, o3_0, o3_1);
+            if constexpr (REP == 4) store_h(3, l3, o3_0, o3_1);
           } else {
             auto store_p = [&](int h_off, float mc, float lc, esimd::simd<float, 64> &oa, esimd::simd<float, 64> &ob) SYCL_ESIMD_FUNCTION {
               const size_t pidx = (static_cast<size_t>(bi) * a.q_heads + (qh0 + h_off)) * a.max_splits + sp;
@@ -2587,9 +2605,86 @@ sycl::event launch_nope_gqa_dec_esimd(sycl::queue &q, const DoryDecAttnArgs &a) 
             store_p(0, m0, l0, o0_0, o0_1);
             store_p(1, m1, l1, o1_0, o1_1);
             store_p(2, m2, l2, o2_0, o2_1);
-            store_p(3, m3, l3, o3_0, o3_1);
+            if constexpr (REP == 4) store_p(3, m3, l3, o3_0, o3_1);
           }
         });
+  });
+}
+
+bool fast_dec_attn_ok(const GpuAttnScratch &sc, int rows, int q_heads, int kv_heads) {
+  static const bool on = env_enabled("XEN_DORY2_FAST_DEC_ATTN", true);
+  const int rep = q_heads / kv_heads;
+  return on && (rep == 3 || rep == 4) && q_heads == rep * kv_heads && sc.max_splits >= 64 && rows <= sc.max_rows;
+}
+
+// n_slots rows, one per slot, or (one_seq) consecutive positions of one sequence.
+sycl::event launch_fast_dec_attn(sycl::queue &q, const bf16 *qkv_in, int qkv_stride,
+                                 const GpuKvLayer &kv, const GpuAttnScratch &sc, bf16 *out_bf16,
+                                 const int32_t *slot_ids, const int32_t *slot_pos, bool one_seq,
+                                 int n_slots, int max_seq_hint, int max_ctx, int q_heads, int kv_heads, int kv_bytes) {
+  const int rep = q_heads / kv_heads;
+  const int q_dim = q_heads * 128;
+  int n_splits = 1;
+  if (max_seq_hint >= 4096) n_splits = 64;
+  else if (max_seq_hint >= 1024) n_splits = 32;
+  else if (max_seq_hint >= 256) n_splits = 16;
+  else if (max_seq_hint >= 64) n_splits = 8;
+
+  DoryDecAttnArgs da{};
+  da.qkv_in = qkv_in;
+  da.k_codes = kv.k_codes;
+  da.k_scales = kv.k_scales;
+  da.v_codes = kv.v_codes;
+  da.v_scales = kv.v_scales;
+  da.slot_ids = slot_ids;
+  da.slot_pos = slot_pos;
+  da.out_bf16 = out_bf16;
+  da.part_o = sc.part_o;
+  da.part_m = sc.part_m;
+  da.part_l = sc.part_l;
+  da.qkv_stride = qkv_stride;
+  da.n_slots = n_slots;
+  da.max_ctx = max_ctx;
+  da.q_heads = q_heads;
+  da.kv_heads = kv_heads;
+  da.n_splits = n_splits;
+  da.max_splits = sc.max_splits;
+  da.scale = 1.0f / sycl::sqrt(128.0f);
+  da.one_seq = one_seq;
+
+  auto launch = [&]<bool SPLIT>() -> sycl::event {
+    if (kv_bytes == 1) return rep == 3 ? launch_nope_gqa_dec_esimd<1, SPLIT, 3>(q, da) : launch_nope_gqa_dec_esimd<1, SPLIT, 4>(q, da);
+    return rep == 3 ? launch_nope_gqa_dec_esimd<0, SPLIT, 3>(q, da) : launch_nope_gqa_dec_esimd<0, SPLIT, 4>(q, da);
+  };
+  if (n_splits == 1) return launch.template operator()<false>();
+  sycl::event ev_sp = launch.template operator()<true>();
+  const size_t total_hq = static_cast<size_t>(n_slots) * q_heads;
+  const int max_sp = sc.max_splits;
+  float *part_o = sc.part_o;
+  float *part_m = sc.part_m;
+  float *part_l = sc.part_l;
+  return q.submit([&](sycl::handler &h) {
+    h.depends_on(ev_sp);
+    h.parallel_for(sycl::nd_range<1>(total_hq * 128, 128), [=](sycl::nd_item<1> it) {
+      const size_t hq = it.get_group(0);
+      const int d = static_cast<int>(it.get_local_id(0));
+      const int bi = static_cast<int>(hq / q_heads);
+      const int qh = static_cast<int>(hq % q_heads);
+      const size_t base = (static_cast<size_t>(bi) * q_heads + qh) * max_sp;
+      float m_max = -1e30f;
+      for (int sp = 0; sp < n_splits; ++sp) m_max = sycl::fmax(m_max, part_m[base + sp]);
+      float l_tot = 0.0f, o_tot = 0.0f;
+      for (int sp = 0; sp < n_splits; ++sp) {
+        const float ls = part_l[base + sp];
+        if (ls > 0.0f) {
+          const float w = sycl::exp(part_m[base + sp] - m_max);
+          l_tot += ls * w;
+          o_tot += part_o[(base + sp) * 128 + d] * w;
+        }
+      }
+      const float inv = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+      out_bf16[static_cast<size_t>(bi) * q_dim + static_cast<size_t>(qh) * 128 + d] = bf16(o_tot * inv);
+    });
   });
 }
 
@@ -2603,70 +2698,9 @@ sycl::event k_dory2_nope_gqa_batch(sycl::queue &q, const bf16 *qkv_in, int qkv_s
   const int q_dim = q_heads * 128;
   const float scale = 1.0f / sycl::sqrt(128.0f);
 
-  static const bool fast_dec_attn = env_enabled("XEN_DORY2_FAST_DEC_ATTN", true);
-  if (fast_dec_attn && rep == 4 && (q_heads % 4 == 0) && sc.max_splits >= 64) {
-    int n_splits = 1;
-    if (max_seq_hint >= 4096) n_splits = 64;
-    else if (max_seq_hint >= 1024) n_splits = 32;
-    else if (max_seq_hint >= 256) n_splits = 16;
-    else if (max_seq_hint >= 64) n_splits = 8;
-
-    DoryDecAttnArgs da{};
-    da.qkv_in = qkv_in;
-    da.k_codes = kv.k_codes;
-    da.k_scales = kv.k_scales;
-    da.v_codes = kv.v_codes;
-    da.v_scales = kv.v_scales;
-    da.slot_ids = slot_ids;
-    da.slot_pos = slot_pos;
-    da.out_bf16 = out_bf16;
-    da.part_o = sc.part_o;
-    da.part_m = sc.part_m;
-    da.part_l = sc.part_l;
-    da.qkv_stride = qkv_stride;
-    da.n_slots = n_slots;
-    da.max_ctx = max_ctx;
-    da.q_heads = q_heads;
-    da.kv_heads = kv_heads;
-    da.n_splits = n_splits;
-    da.max_splits = sc.max_splits;
-    da.scale = scale;
-
-    if (n_splits == 1) {
-      if (kv_bytes == 1) return launch_nope_gqa_dec_esimd<1, false>(q, da);
-      return launch_nope_gqa_dec_esimd<0, false>(q, da);
-    }
-    sycl::event ev_sp = (kv_bytes == 1) ? launch_nope_gqa_dec_esimd<1, true>(q, da)
-                                        : launch_nope_gqa_dec_esimd<0, true>(q, da);
-    const size_t total_hq = static_cast<size_t>(n_slots) * q_heads;
-    const int max_sp = sc.max_splits;
-    float *part_o = sc.part_o;
-    float *part_m = sc.part_m;
-    float *part_l = sc.part_l;
-    return q.submit([&](sycl::handler &h) {
-      h.depends_on(ev_sp);
-      h.parallel_for(sycl::nd_range<1>(total_hq * 128, 128), [=](sycl::nd_item<1> it) {
-        const size_t hq = it.get_group(0);
-        const int d = static_cast<int>(it.get_local_id(0));
-        const int bi = static_cast<int>(hq / q_heads);
-        const int qh = static_cast<int>(hq % q_heads);
-        const size_t base = (static_cast<size_t>(bi) * q_heads + qh) * max_sp;
-        float m_max = -1e30f;
-        for (int sp = 0; sp < n_splits; ++sp) m_max = sycl::fmax(m_max, part_m[base + sp]);
-        float l_tot = 0.0f, o_tot = 0.0f;
-        for (int sp = 0; sp < n_splits; ++sp) {
-          const float ls = part_l[base + sp];
-          if (ls > 0.0f) {
-            const float w = sycl::exp(part_m[base + sp] - m_max);
-            l_tot += ls * w;
-            o_tot += part_o[(base + sp) * 128 + d] * w;
-          }
-        }
-        const float inv = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-        out_bf16[static_cast<size_t>(bi) * q_dim + static_cast<size_t>(qh) * 128 + d] = bf16(o_tot * inv);
-      });
-    });
-  }
+  if (fast_dec_attn_ok(sc, n_slots, q_heads, kv_heads))
+    return launch_fast_dec_attn(q, qkv_in, qkv_stride, kv, sc, out_bf16, slot_ids, slot_pos, /*one_seq=*/false,
+                                n_slots, max_seq_hint, max_ctx, q_heads, kv_heads, kv_bytes);
 
   int n_splits = 1;
   if (max_seq_hint >= 1024 && sc.max_splits >= 4) {

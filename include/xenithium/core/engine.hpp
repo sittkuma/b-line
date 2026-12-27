@@ -76,6 +76,8 @@ struct SamplingParams {
   // this request's reasoning-token budget: -2 = the engine-wide BatchConfig::thinking_budget, -1 = no budget for it,
   // >= 0 = that many (the server sets it per request from the effort table / the request's own thinking_token_budget).
   int32_t thinking_budget = -2;
+  // looped models (dory2): passes over the recurrent core for this request, 1..ModelInfo::max_loops; 0 = the server's setting
+  int32_t loops = 0;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -259,6 +261,7 @@ struct ModelInfo {
   int32_t max_model_len = 0;
   SamplingParams default_sampling;  // generation_config.json defaults
   bool prompt_logprobs = true;      // the engine can return the prompt's logprobs (echo + logprobs)
+  int32_t max_loops = 0;            // StepModel::max_loops(): most loops a request may ask for, and the default (0 = no such choice)
 };
 
 class Engine {

@@ -37,14 +37,23 @@ RUN if dpkg -l | grep -qi 'intel-oneapi-ccl'; then echo "oneCCL must not be in t
 # ---------------------------------------------------------------- build
 FROM deps AS build
 ARG XEN_BUILD_REV=
+# the GPU the kernels are compiled for: bmg = Battlemage (Arc Pro B-series, B580), ptl-h = Panther Lake Arc B390
+ARG XEN_SYCL_DEVICE=bmg
+# parallel compile and device-link jobs; empty = every core, 16 device-link jobs (lower it on a machine short of memory)
+ARG XEN_BUILD_JOBS=
+# build only these targets and skip the host gates (docs/ptl-b390.md); empty = everything, gates included
+ARG XEN_BUILD_TARGETS=
 COPY . /opt/xenithium
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
 # Same configure as scripts/build-host.sh (Release, icpx, AOT for bmg), then the host gates (ctest label host; the gpu
 # gates need the cards: run scripts/test.sh on the host or in the container). Every host test is a hard gate now:
 # any host test failure aborts the image build.
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
-      cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}"; \
-      cmake --build build -j "$(nproc)"; \
+      cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}" \
+        -DXENITHIUM_SYCL_DEVICE="${XEN_SYCL_DEVICE}" -DXENITHIUM_LINK_JOBS="${XEN_BUILD_JOBS:-16}"; \
+      jobs=${XEN_BUILD_JOBS:-$(nproc)}; \
+      if [[ -n "${XEN_BUILD_TARGETS}" ]]; then cmake --build build -j "$jobs" --target ${XEN_BUILD_TARGETS}; exit 0; fi; \
+      cmake --build build -j "$jobs"; \
       ctest --test-dir build -L host --output-on-failure'
 # What the runtime image takes: the tools (not the test binaries) and the kernel library they load from build/.
 RUN mkdir -p /stage/build && \
@@ -83,7 +92,7 @@ COPY docker/entrypoint.sh docker/
 COPY LICENSE NOTICE /opt/xenithium/
 # The docker client (compose.yaml mounts the host's socket): the launcher and start-server.sh check which containers hold
 # the cards, as on the host.
-COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker.io/library/docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2 ZE_ENABLE_VALIDATION_LAYER=0
 # Every library the binaries and the SYCL Level Zero adapters load must resolve (a missing libumf / libhwloc makes SYCL
 # report "no device" while Level Zero works), and the OpenCL ICD oneDNN builds its GPU kernels through must be there.

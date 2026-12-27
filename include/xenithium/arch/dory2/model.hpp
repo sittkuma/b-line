@@ -47,6 +47,7 @@ struct ModelOptions {
   int draft_depth = 4;      // 1..7 (clamped)
   bool graphs = true;
   bool stream_l2 = true;
+  double prefix_gib = 0;    // host memory for the prefix cache's snapshots (0 = no prefix cache; one slot only)
 };
 
 class Model final : public core::StepModel {
@@ -74,6 +75,17 @@ class Model final : public core::StepModel {
   int prefill_chunk() const override;
 
   void begin(int slot) override;
+  int max_loops() const override;  // --dory-loops, with one slot (a step runs its slots together, with one loop count)
+  void set_loops(int slot, int loops) override;
+  // The prefix cache (core:StepModel), with one slot: the KV rows stay where they are, a snapshot holds the recurrent states
+  int snap_capacity() const override;
+  int snap_align() const override { return 64; }
+  bool prefix_strict() const override { return false; }  // the draft pass keeps no row that depends on the next token
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;

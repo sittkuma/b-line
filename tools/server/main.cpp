@@ -369,6 +369,7 @@ int server_main(int argc, char **argv) {
     if (auto remote = backend->make_engine(info, eos)) {  // an engine that is not a StepModel (DeepSeek-V4.1: its engine process over loopback)
       engine = std::move(remote);
     } else {
+      info.max_loops = backend->step_model().max_loops();
       core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
       if (o.thinking_budget > 0) {
         const std::string end_note =
