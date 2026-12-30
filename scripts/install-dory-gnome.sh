@@ -37,6 +37,7 @@ if [[ ! -e $env_file ]]; then
   cat > "$env_file" <<'ENV'
 # Settings of the Dory server the GNOME extension starts (scripts/b390-dory2.sh). Restart the server after a change.
 #PACK=W4_G32-Q8
+#PACK=Q8_0-abliterated
 #MODELS=/home/you/models/dory2-4b
 # more server arguments, for example --vision-cpu 1
 SERVE_ARGS=

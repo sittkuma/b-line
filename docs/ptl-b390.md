@@ -105,6 +105,10 @@ scripts/b390-dory2.sh serve      # http://127.0.0.1:8000/v1, this machine only; 
 
 - `PACK=W4_G32-Q8` before `fetch` and `serve` picks the 2.69 GiB pack: less memory read per token, so faster, and less
   exact (KL 0.04371 against 0.00078).
+- `PACK=Q8_0-abliterated` before `fetch` and `serve` picks Dory 2.0 with its refusals removed
+  ([javiermtinez/…-BF16-abliterated](https://huggingface.co/javiermtinez/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16-abliterated), not by
+  NVIDIA). `fetch` downloads the unquantized checkpoint (8.2 GB, deleted afterwards), and `scripts/pack-dory2.py` makes a
+  Q8_0 pack of 4.4 GB from it: same size, speed and settings as `Q8_0`. A GGUF file cannot be loaded.
 - `serve` runs one slot, the full 262,144-token context and int8 KV, without self-drafting: about 8 GiB by calculation
   (Q8_0 weights 4.1, KV 3.05, states and scratch 0.5). `serve --kv int4` takes 1.2 GiB off, `serve --context 65536` 2.3 GiB.
   `serve --dory-loop-draft 1` turns self-drafting on: 3 GiB more for its own KV cache, a slower read of every prompt, and
